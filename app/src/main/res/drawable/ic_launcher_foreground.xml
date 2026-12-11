@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 文件夹 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,38 L47,38 L53,44 L78,44 A4,4 0 0 1 82,48 L82,72 A4,4 0 0 1 78,76 L30,76 A4,4 0 0 1 26,72 L26,42 A4,4 0 0 1 30,38 Z" />
+    <!-- 水面 -->
+    <path
+        android:fillColor="#7FD4E8"
+        android:pathData="M26,54 L82,54 L82,72 A4,4 0 0 1 78,76 L30,76 A4,4 0 0 1 26,72 Z" />
+    <!-- 波浪 -->
+    <path
+        android:fillColor="#0B3D4F"
+        android:pathData="M31,68 C37,62 43,74 49,68 C55,62 61,74 67,68 C70,65 73,66 77,68 L77,72 L31,72 Z" />
+</vector>

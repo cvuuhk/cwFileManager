@@ -1,0 +1,24 @@
+# 参考 APK 目录：仅用于本地反编译、研究实现原理，不纳入版本控制
+/reference-apks/
+
+# 散落的 APK 文件
+*.apk
+
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# 本地环境配置（SDK 路径等）
+local.properties
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+
+# 签名文件
+*.jks
+*.keystore
