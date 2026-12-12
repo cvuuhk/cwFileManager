@@ -1,7 +1,14 @@
 package com.chiwen.filemanager.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,14 +22,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
@@ -45,21 +55,138 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.chiwen.filemanager.data.SmbConnection
+import com.chiwen.filemanager.data.SmbVersion
 import com.chiwen.filemanager.ui.theme.ChiwenTheme
+
+@Composable
+fun HomeScreen(modifier: Modifier = Modifier) {
+    val viewModel: SmbViewModel = viewModel()
+    val context = LocalContext.current
+    val savedConnections by viewModel.savedConnections.collectAsStateWithLifecycle()
+    var showSmbDialog by remember { mutableStateOf(false) }
+    var editingConnection by remember { mutableStateOf<SmbConnection?>(null) }
+    var pendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingTestConnection by remember { mutableStateOf<SmbConnection?>(null) }
+
+    val localNetworkPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val connection = pendingTestConnection
+        pendingTestConnection = null
+        if (showSmbDialog) {
+            if (granted && connection != null) {
+                viewModel.testConnection(connection)
+            } else if (!granted) {
+                viewModel.reportLocalNetworkPermissionDenied()
+            }
+        }
+    }
+
+    HomeContent(
+        connections = savedConnections,
+        pendingDeleteId = pendingDeleteId,
+        onAddSmbClick = {
+            pendingDeleteId = null
+            editingConnection = null
+            viewModel.resetTestState()
+            showSmbDialog = true
+        },
+        onEditSmbClick = { connection ->
+            pendingDeleteId = null
+            editingConnection = connection
+            viewModel.resetTestState()
+            showSmbDialog = true
+        },
+        onDeleteSmbClick = { connection ->
+            if (pendingDeleteId == connection.id) {
+                viewModel.deleteConnection(connection.id)
+                pendingDeleteId = null
+            } else {
+                pendingDeleteId = connection.id
+            }
+        },
+        onResetPendingDelete = { pendingDeleteId = null },
+        modifier = modifier,
+    )
+
+    if (showSmbDialog) {
+        SmbConnectionDialog(
+            initialConnection = editingConnection,
+            testState = viewModel.testState,
+            onDismiss = {
+                showSmbDialog = false
+                editingConnection = null
+                pendingTestConnection = null
+                viewModel.resetTestState()
+            },
+            onResetTest = viewModel::resetTestState,
+            onTest = { connection ->
+                val needsLocalNetworkPermission =
+                    Build.VERSION.SDK_INT >= 37 &&
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.ACCESS_LOCAL_NETWORK,
+                        ) != PackageManager.PERMISSION_GRANTED
+
+                if (needsLocalNetworkPermission) {
+                    pendingTestConnection = connection
+                    localNetworkPermissionLauncher.launch(
+                        Manifest.permission.ACCESS_LOCAL_NETWORK,
+                    )
+                } else {
+                    viewModel.testConnection(connection)
+                }
+            },
+            onSave = { connection ->
+                viewModel.saveConnection(connection) {
+                    showSmbDialog = false
+                    editingConnection = null
+                    pendingTestConnection = null
+                    viewModel.resetTestState()
+                }
+            },
+        )
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(modifier: Modifier = Modifier) {
+private fun HomeContent(
+    connections: List<SmbConnection>,
+    pendingDeleteId: String?,
+    onAddSmbClick: () -> Unit,
+    onEditSmbClick: (SmbConnection) -> Unit,
+    onDeleteSmbClick: (SmbConnection) -> Unit,
+    onResetPendingDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Scaffold(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .pointerInput(pendingDeleteId) {
+                if (pendingDeleteId != null) {
+                    detectTapGestures(onTap = { onResetPendingDelete() })
+                }
+            },
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             LargeTopAppBar(
@@ -78,10 +205,10 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = {}) {
+                    IconButton(onClick = onResetPendingDelete) {
                         Icon(Icons.Rounded.Search, contentDescription = "搜索")
                     }
-                    IconButton(onClick = {}) {
+                    IconButton(onClick = onResetPendingDelete) {
                         Icon(Icons.Rounded.Settings, contentDescription = "设置")
                     }
                 },
@@ -93,7 +220,7 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                onClick = {},
+                onClick = onResetPendingDelete,
                 icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
                 text = { Text("新建") },
             )
@@ -111,9 +238,21 @@ fun HomeScreen(modifier: Modifier = Modifier) {
         ) {
             item { StorageCard() }
             item { SectionHeader(title = "SMB / NAS", hint = "传输性能优先") }
-            item { SmbCard() }
+            if (connections.isEmpty()) {
+                item { EmptySmbCard(onAddClick = onAddSmbClick) }
+            } else {
+                items(items = connections, key = { it.id }) { connection ->
+                    SmbConnectionCard(
+                        connection = connection,
+                        isPendingDelete = connection.id == pendingDeleteId,
+                        onEdit = { onEditSmbClick(connection) },
+                        onDelete = { onDeleteSmbClick(connection) },
+                    )
+                }
+                item { AddSmbButton(onClick = onAddSmbClick) }
+            }
             item { SectionHeader(title = "快捷访问") }
-            item { CategoryGrid() }
+            item { CategoryGrid(onItemClick = onResetPendingDelete) }
         }
     }
 }
@@ -176,7 +315,7 @@ private fun StorageCard() {
 }
 
 @Composable
-private fun SmbCard() {
+private fun EmptySmbCard(onAddClick: () -> Unit) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -221,17 +360,141 @@ private fun SmbCard() {
             }
             Spacer(Modifier.height(16.dp))
             FilledTonalButton(
-                onClick = {},
+                onClick = onAddClick,
                 modifier = Modifier.align(Alignment.End),
             ) {
-                Text("添加 SMB 连接")
-                Spacer(Modifier.width(6.dp))
                 Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    imageVector = Icons.Rounded.Add,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )
+                Spacer(Modifier.width(6.dp))
+                Text("添加 SMB 连接")
             }
+        }
+    }
+}
+
+@Composable
+private fun SmbConnectionCard(
+    connection: SmbConnection,
+    isPendingDelete: Boolean,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val containerColor = if (isPendingDelete) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val contentColor = if (isPendingDelete) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val iconContainerColor = if (isPendingDelete) {
+        MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    val iconTint = if (isPendingDelete) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = containerColor,
+            contentColor = contentColor,
+        ),
+        border = if (isPendingDelete) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+        } else {
+            null
+        },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, top = 12.dp, end = 8.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(iconContainerColor),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Router,
+                    contentDescription = null,
+                    tint = iconTint,
+                )
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = connection.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = if (isPendingDelete) {
+                        "再次点击删除按钮确认删除"
+                    } else {
+                        "${connection.target} · ${connection.version.label}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isPendingDelete) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            IconButton(onClick = onEdit) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "编辑 ${connection.displayName}",
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = if (isPendingDelete) {
+                        Icons.Rounded.Delete
+                    } else {
+                        Icons.Rounded.DeleteOutline
+                    },
+                    contentDescription = if (isPendingDelete) {
+                        "确认删除 ${connection.displayName}"
+                    } else {
+                        "删除 ${connection.displayName}"
+                    },
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddSmbButton(onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        FilledTonalButton(onClick = onClick) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("添加 SMB 连接")
         }
     }
 }
@@ -267,7 +530,7 @@ private val categories = listOf(
 )
 
 @Composable
-private fun CategoryGrid() {
+private fun CategoryGrid(onItemClick: () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         categories.chunked(3).forEach { rowItems ->
             Row(
@@ -275,7 +538,11 @@ private fun CategoryGrid() {
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 rowItems.forEach { category ->
-                    CategoryItem(category = category, modifier = Modifier.weight(1f))
+                    CategoryItem(
+                        category = category,
+                        onClick = onItemClick,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
                 repeat(3 - rowItems.size) {
                     Spacer(Modifier.weight(1f))
@@ -286,9 +553,13 @@ private fun CategoryGrid() {
 }
 
 @Composable
-private fun CategoryItem(category: Category, modifier: Modifier = Modifier) {
+private fun CategoryItem(
+    category: Category,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Card(
-        modifier = modifier.clickable(onClick = {}),
+        modifier = modifier.clickable(onClick = onClick),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface,
@@ -342,6 +613,42 @@ private fun SectionHeader(title: String, hint: String? = null) {
 @Composable
 private fun HomeScreenPreview() {
     ChiwenTheme(dynamicColor = false) {
-        HomeScreen()
+        HomeContent(
+            connections = emptyList(),
+            pendingDeleteId = null,
+            onAddSmbClick = {},
+            onEditSmbClick = {},
+            onDeleteSmbClick = {},
+            onResetPendingDelete = {},
+        )
+    }
+}
+
+@Preview(showBackground = true, widthDp = 800, heightDp = 1200)
+@Composable
+private fun HomeScreenSavedPreview() {
+    ChiwenTheme(dynamicColor = false) {
+        HomeContent(
+            connections = listOf(
+                SmbConnection(
+                    displayName = "家里 NAS",
+                    host = "192.168.1.101",
+                    port = 445,
+                    username = "admin",
+                    version = SmbVersion.AUTO,
+                ),
+                SmbConnection(
+                    displayName = "公司 NAS",
+                    host = "nas.company.lan",
+                    port = 445,
+                    version = SmbVersion.SMB3,
+                ),
+            ),
+            pendingDeleteId = null,
+            onAddSmbClick = {},
+            onEditSmbClick = {},
+            onDeleteSmbClick = {},
+            onResetPendingDelete = {},
+        )
     }
 }
