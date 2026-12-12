@@ -15,9 +15,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +37,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -41,10 +54,12 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -54,12 +69,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,12 +88,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -89,14 +112,24 @@ import com.chiwen.filemanager.util.ImageGallerySession
 import com.chiwen.filemanager.util.ImagePreviewCache
 import com.chiwen.filemanager.util.ThumbnailSupport
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
+import kotlin.math.roundToInt
 
 private val browserDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+
+private const val BROWSER_PREFERENCES = "browser_preferences"
+private const val PREF_IS_GRID = "is_grid"
+private const val PREF_GRID_COLUMNS = "grid_columns"
+private const val MIN_GRID_COLUMNS = 5
+private const val MAX_GRID_COLUMNS = 8
+private const val DEFAULT_GRID_COLUMNS = 5
 
 private enum class FileSortOption(val label: String) {
     NAME("名称"),
@@ -144,6 +177,53 @@ fun FileBrowserScreen(
     var sortOption by rememberSaveable { mutableStateOf(FileSortOption.NAME) }
     var ascending by rememberSaveable { mutableStateOf(true) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
+
+    val preferences = remember {
+        context.getSharedPreferences(BROWSER_PREFERENCES, Context.MODE_PRIVATE)
+    }
+    var isGrid by rememberSaveable {
+        mutableStateOf(preferences.getBoolean(PREF_IS_GRID, true))
+    }
+    var gridColumns by rememberSaveable {
+        mutableIntStateOf(
+            preferences.getInt(PREF_GRID_COLUMNS, DEFAULT_GRID_COLUMNS)
+                .coerceIn(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
+        )
+    }
+
+    var liveGridScale by remember { mutableFloatStateOf(1f) }
+    var gridScaleJob by remember { mutableStateOf<Job?>(null) }
+    var gridZoomHintColumns by remember { mutableStateOf<Int?>(null) }
+
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val shakeDistancePx = with(density) { 8.dp.toPx() }
+    val hintShake = remember { Animatable(0f) }
+    var hintShakeJob by remember { mutableStateOf<Job?>(null) }
+
+    fun shakeHint() {
+        hintShakeJob?.cancel()
+        hintShakeJob = scope.launch {
+            hintShake.snapTo(0f)
+            listOf(
+                -shakeDistancePx,
+                shakeDistancePx,
+                -shakeDistancePx * 0.7f,
+                shakeDistancePx * 0.7f,
+                -shakeDistancePx * 0.35f,
+                shakeDistancePx * 0.35f,
+                0f,
+            ).forEach { offset ->
+                hintShake.animateTo(offset, animationSpec = tween(durationMillis = 35))
+            }
+        }
+    }
+
+    val gridOverlayAlpha by animateFloatAsState(
+        targetValue = if (gridZoomHintColumns != null) 0.35f else 0f,
+        animationSpec = tween(durationMillis = 120),
+        label = "gridZoomOverlay",
+    )
 
     val legacyPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -231,6 +311,46 @@ fun FileBrowserScreen(
         }
     }
 
+    fun requestOpenImage(file: File) {
+        if (preparingImage) return
+        preparingImage = true
+
+        val images = sortedEntries
+            .filter { ThumbnailSupport.isViewableImage(it) }
+            .ifEmpty { listOf(file) }
+        val initialIndex = images
+            .indexOfFirst { it.absolutePath == file.absolutePath }
+            .coerceAtLeast(0)
+        ImageGallerySession.set(images, initialIndex)
+
+        scope.launch {
+            val future = Glide.with(context)
+                .asBitmap()
+                .load(file)
+                .override(2048, 2048)
+                .fitCenter()
+                .signature(ObjectKey(ImagePreviewCache.key(file)))
+                .submit()
+            try {
+                val decoded = withContext(Dispatchers.IO) {
+                    future.get()
+                }
+                val owned = withContext(Dispatchers.Default) {
+                    decoded.copy(Bitmap.Config.ARGB_8888, false)
+                }
+                if (owned != null) {
+                    ImagePreviewCache.put(file, owned)
+                }
+            } catch (_: Exception) {
+                // 查看页会按需重新加载
+            } finally {
+                Glide.with(context).clear(future)
+                preparingImage = false
+            }
+            onOpenImage(file)
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -260,6 +380,23 @@ fun FileBrowserScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = {
+                            isGrid = !isGrid
+                            preferences.edit()
+                                .putBoolean(PREF_IS_GRID, isGrid)
+                                .apply()
+                        },
+                    ) {
+                        Icon(
+                            imageVector = if (isGrid) {
+                                Icons.Rounded.ViewList
+                            } else {
+                                Icons.Rounded.GridView
+                            },
+                            contentDescription = if (isGrid) "切换为列表" else "切换为平铺",
+                        )
+                    }
                     Box {
                         IconButton(onClick = { sortMenuExpanded = true }) {
                             Icon(
@@ -343,68 +480,308 @@ fun FileBrowserScreen(
                     .padding(padding),
             )
 
-            else -> LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-            ) {
-                item {
-                    Text(
-                        text = "共 ${sortedEntries.size} 项 · $sortLabel",
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                items(items = sortedEntries, key = { it.absolutePath }) { file ->
-                    FileRow(
-                        file = file,
-                        onOpenDirectory = {
-                            if (file.isDirectory) {
-                                openDirectory(file.absolutePath)
-                            }
-                        },
-                        onOpenImage = {
-                            if (!preparingImage) {
-                                preparingImage = true
-                                val images = sortedEntries
-                                    .filter { ThumbnailSupport.isViewableImage(it) }
-                                    .ifEmpty { listOf(file) }
-                                val initialIndex = images
-                                    .indexOfFirst { it.absolutePath == file.absolutePath }
-                                    .coerceAtLeast(0)
-                                ImageGallerySession.set(images, initialIndex)
+            else -> if (isGrid) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                ) {
+                    LazyVerticalGrid(
+                    columns = GridCells.Fixed(gridColumns),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            var lastBoundaryFeedbackAt = 0L
 
-                                scope.launch {
-                                    val future = Glide.with(context)
-                                        .asBitmap()
-                                        .load(file)
-                                        .override(2048, 2048)
-                                        .fitCenter()
-                                        .signature(ObjectKey(ImagePreviewCache.key(file)))
-                                        .submit()
-                                    try {
-                                        val decoded = withContext(Dispatchers.IO) {
-                                            future.get()
+                            awaitEachGesture {
+                                var pinchActive = false
+                                var pinchStartColumns = gridColumns
+                                var totalZoom = 1f
+
+                                gridScaleJob?.cancel()
+                                liveGridScale = 1f
+                                awaitFirstDown(requireUnconsumed = false)
+
+                                try {
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val pressedCount = event.changes.count { it.pressed }
+
+                                        if (pressedCount >= 2) {
+                                            if (!pinchActive) {
+                                                pinchActive = true
+                                                gridZoomHintColumns = gridColumns
+                                            }
                                         }
-                                        val owned = withContext(Dispatchers.Default) {
-                                            decoded.copy(Bitmap.Config.ARGB_8888, false)
+
+                                        if (pinchActive) {
+                                            totalZoom = (totalZoom * event.calculateZoom())
+                                                .coerceIn(0.2f, 5f)
+
+                                            val rawColumns = pinchStartColumns / totalZoom
+                                            val newColumns = rawColumns
+                                                .roundToInt()
+                                                .coerceIn(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS)
+
+                                            if (newColumns != gridColumns) {
+                                                gridColumns = newColumns
+                                                gridZoomHintColumns = newColumns
+                                            }
+
+                                            liveGridScale = if (
+                                                rawColumns <= MIN_GRID_COLUMNS ||
+                                                rawColumns >= MAX_GRID_COLUMNS
+                                            ) {
+                                                1f
+                                            } else {
+                                                newColumns * totalZoom / pinchStartColumns
+                                            }
+
+                                            if (rawColumns < MIN_GRID_COLUMNS - 0.05f ||
+                                                rawColumns > MAX_GRID_COLUMNS + 0.05f
+                                            ) {
+                                                val now = System.currentTimeMillis()
+                                                if (now - lastBoundaryFeedbackAt > 500L) {
+                                                    lastBoundaryFeedbackAt = now
+                                                    haptics.performHapticFeedback(
+                                                        HapticFeedbackType.TextHandleMove,
+                                                    )
+                                                    shakeHint()
+                                                }
+                                            }
+
+                                            event.changes.forEach { it.consume() }
                                         }
-                                        if (owned != null) {
-                                            ImagePreviewCache.put(file, owned)
+                                    } while (event.changes.any { it.pressed })
+                                } finally {
+                                    if (pinchActive) {
+                                        if (gridColumns != pinchStartColumns) {
+                                            preferences.edit()
+                                                .putInt(PREF_GRID_COLUMNS, gridColumns)
+                                                .apply()
                                         }
-                                    } catch (_: Exception) {
-                                        // 查看页会按需重新加载
-                                    } finally {
-                                        Glide.with(context).clear(future)
-                                        preparingImage = false
+
+                                        gridZoomHintColumns = null
+                                        hintShakeJob?.cancel()
+
+                                        val startScale = liveGridScale
+                                        gridScaleJob = scope.launch {
+                                            animate(
+                                                initialValue = startScale,
+                                                targetValue = 1f,
+                                                animationSpec = tween(durationMillis = 180),
+                                            ) { value, _ ->
+                                                liveGridScale = value
+                                            }
+                                            liveGridScale = 1f
+                                        }
+                                    } else {
+                                        gridZoomHintColumns = null
                                     }
-                                    onOpenImage(file)
                                 }
                             }
+                        }
+                        .graphicsLayer {
+                            scaleX = liveGridScale
+                            scaleY = liveGridScale
                         },
+                    contentPadding = PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        BrowserHeader(
+                            count = sortedEntries.size,
+                            sortLabel = sortLabel,
+                        )
+                    }
+                    gridItems(
+                        items = sortedEntries,
+                        key = { it.absolutePath },
+                    ) { file ->
+                        GridFileItem(
+                            file = file,
+                            onOpenDirectory = {
+                                if (file.isDirectory) {
+                                    openDirectory(file.absolutePath)
+                                }
+                            },
+                            onOpenImage = { requestOpenImage(file) },
+                        )
+                    }
+                }
+
+                if (gridOverlayAlpha > 0.001f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.White.copy(alpha = gridOverlayAlpha)),
                     )
                 }
+
+                gridZoomHintColumns?.let { count ->
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 16.dp)
+                            .graphicsLayer {
+                                translationX = hintShake.value
+                            },
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.inverseSurface,
+                    ) {
+                        Text(
+                            text = "每列 $count 个",
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                        )
+                    }
+                }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                ) {
+                    item {
+                        BrowserHeader(
+                            count = sortedEntries.size,
+                            sortLabel = sortLabel,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                        )
+                    }
+                    items(items = sortedEntries, key = { it.absolutePath }) { file ->
+                        FileRow(
+                            file = file,
+                            onOpenDirectory = {
+                                if (file.isDirectory) {
+                                    openDirectory(file.absolutePath)
+                                }
+                            },
+                            onOpenImage = { requestOpenImage(file) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowserHeader(
+    count: Int,
+    sortLabel: String,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = "共 $count 项 · $sortLabel",
+        modifier = modifier,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun FileThumbnail(
+    file: File,
+    sizePx: Int,
+    iconSize: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val category = fileCategory(file)
+    val glideThumbnail = rememberGlideThumbnail(file, sizePx)
+    var documentThumbnail by remember(
+        file.absolutePath,
+        file.length(),
+        file.lastModified(),
+        sizePx,
+    ) {
+        mutableStateOf<Bitmap?>(null)
+    }
+    LaunchedEffect(file.absolutePath, file.length(), file.lastModified(), sizePx) {
+        documentThumbnail = if (DocumentThumbnailLoader.supports(file)) {
+            DocumentThumbnailLoader.load(context, file, sizePx)
+        } else {
+            null
+        }
+    }
+    val thumbnail = documentThumbnail ?: glideThumbnail
+
+    Box(
+        modifier = modifier.background(category.tint.copy(alpha = 0.14f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (thumbnail != null) {
+            Image(
+                bitmap = thumbnail.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Icon(
+                imageVector = category.icon,
+                contentDescription = null,
+                tint = category.tint,
+                modifier = Modifier.size(iconSize),
+            )
+        }
+    }
+}
+
+@Composable
+private fun GridFileItem(
+    file: File,
+    onOpenDirectory: () -> Unit,
+    onOpenImage: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isViewableImage = ThumbnailSupport.isViewableImage(file)
+    val itemClickable = file.isDirectory || isViewableImage
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(enabled = itemClickable) {
+                when {
+                    file.isDirectory -> onOpenDirectory()
+                    isViewableImage -> onOpenImage()
+                }
+            },
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        Column {
+            FileThumbnail(
+                file = file,
+                sizePx = 400,
+                iconSize = 48.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f),
+            )
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Text(
+                    text = file.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = if (file.isDirectory) {
+                        "文件夹"
+                    } else {
+                        formatFileSize(file.length())
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
@@ -416,22 +793,8 @@ private fun FileRow(
     onOpenDirectory: () -> Unit,
     onOpenImage: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val category = fileCategory(file)
     val isViewableImage = ThumbnailSupport.isViewableImage(file)
     val rowClickable = file.isDirectory || isViewableImage
-    val glideThumbnail = rememberGlideThumbnail(file)
-    var documentThumbnail by remember(file.absolutePath, file.length(), file.lastModified()) {
-        mutableStateOf<Bitmap?>(null)
-    }
-    LaunchedEffect(file.absolutePath, file.length(), file.lastModified()) {
-        documentThumbnail = if (DocumentThumbnailLoader.supports(file)) {
-            DocumentThumbnailLoader.load(context, file)
-        } else {
-            null
-        }
-    }
-    val thumbnail = documentThumbnail ?: glideThumbnail
 
     Row(
         modifier = Modifier
@@ -445,30 +808,14 @@ private fun FileRow(
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
+        FileThumbnail(
+            file = file,
+            sizePx = 160,
+            iconSize = 24.dp,
             modifier = Modifier
                 .size(44.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(category.tint.copy(alpha = 0.14f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            val bitmap = thumbnail
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Icon(
-                    imageVector = category.icon,
-                    contentDescription = null,
-                    tint = category.tint,
-                    modifier = Modifier.size(24.dp),
-                )
-            }
-        }
+                .clip(RoundedCornerShape(14.dp)),
+        )
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
