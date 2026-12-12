@@ -100,7 +100,7 @@ app/src/main/java/com/chiwen/filemanager/
 │   ├── FileBrowserScreen.kt            # BrowserScreen 通用浏览 UI；本地 / SMB 共用布局、排序、隐藏、刷新、捏合列数
 │   ├── GlideThumbnail.kt               # 图片 / 视频 Glide 缩略图 Composable
 │   ├── OpenWithDialog.kt               # “仅一次 / 始终”应用选择框
-│   ├── ImageActivity.kt                # 全屏看图 Activity，系统栏恢复与无转场退出
+│   ├── ImageActivity.kt                # 看图 Activity，透明系统栏与无转场退出
 │   ├── ImageViewerScreen.kt            # 横向图库、缩放、双击、预加载
 │   └── theme/Theme.kt                  # Material 3 动态取色与明暗主题
 └── util/
@@ -187,8 +187,8 @@ Compose Screen
 ### 6.4 图片查看
 
 - 入口：`FileBrowserScreen.requestOpenImage` 收集当前目录所有可查看图片，写入 `ImageGallerySession`，并用 Glide 预解码当前图片 2048px 后放入 `ImagePreviewCache`，然后启动 `ImageActivity`。
-- `ImageActivity` 使用 `Theme.ChiwenImageViewer`：黑色背景、无 ActionBar、隐藏系统栏，允许边缘滑动临时呼出。
-- 退出时先恢复系统栏，延迟 300ms 再 `finish()`，并通过 `overridePendingTransition(0, 0)` 与启动时的 `ActivityOptions.makeCustomAnimation(0, 0)` 保证无转场。
+- `ImageActivity` 使用 `Theme.ChiwenImageViewer`：黑色背景、无 ActionBar；状态栏和导航栏始终显示，但背景透明、浮在图片之上，图片内容延伸到系统栏下面。
+- 退出时直接 `finish()`，不再等待系统栏恢复；通过 `overridePendingTransition(0, 0)` 与启动时的 `ActivityOptions.makeCustomAnimation(0, 0)` 保证无转场。
 - 横向 `HorizontalPager`，`beyondViewportPageCount = 1`，相邻图片提前 `preload`。
 - 缩放：双指围绕手势中心缩放，范围 1x–6x，带平移；双击在 1x 与 2.5x 间切换；缩放到 1x 时归零偏移。
 - 加载失败显示重试按钮；页面退出时清理 Glide target。
@@ -238,7 +238,7 @@ Compose Screen
 ### 6.7 动效与系统栏
 
 - `NavHost` 的进入 / 退出 / pop 转场全部为 `None`。
-- 看图 Activity 自己管理系统栏，返回时先恢复再结束，避免系统栏滑过文件列表。
+- 看图 Activity 的系统栏始终显示且透明，返回直接结束，不再做系统栏恢复动画。
 - 网格缩放遮罩、提示抖动、回弹均为短时动画（120–180ms），不引入页面级转场。
 - 除网格边界外，不新增触感反馈。
 
@@ -306,7 +306,7 @@ Compose Screen
 4. 排序各项与升降序正确，文件夹始终在前。
 5. 列表 / 网格切换后重启应用仍保持；网格默认 5 列。
 6. 双指缩放时列数实时变化、提示同步、松手回弹；到 5 / 8 列时抖动并轻微震动；正常切换列数不震动。
-7. 打开图片：无黑屏闪烁、全屏无系统栏；左右翻页、双指缩放、双击缩放 / 复位正常；返回无转场且系统栏恢复。
+7. 打开图片：无黑屏闪烁；状态栏/导航栏始终显示且透明浮在图片上；左右翻页、双指缩放、双击缩放 / 复位正常；返回立即完成且无转场。
 8. 打开非图片文件：首次出现应用选择框；“仅一次”不记忆；“始终”后再次打开直接进入；卸载目标应用或使 Component 失效后能回到选择框。
 9. SMB：新增、编辑、删除（两次确认）、连接测试成功提示包含方言；点击连接卡片能进入共享根目录，子目录可进入/返回，刷新可用；AUTO 在仅支持 SMB2 的服务端能回退；Android 17 上会先申请局域网权限。
 10. 全程不要清除应用数据，避免丢失已保存连接与布局设置。

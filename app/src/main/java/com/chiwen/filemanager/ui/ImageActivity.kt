@@ -1,12 +1,11 @@
 package com.chiwen.filemanager.ui
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import com.chiwen.filemanager.ui.theme.ChiwenTheme
 import com.chiwen.filemanager.util.ImageGallerySession
 import java.io.File
@@ -25,14 +24,11 @@ class ImageActivity : ComponentActivity() {
             return
         }
 
-        enableEdgeToEdge()
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-        }
+        // 系统栏始终显示，但背景透明，让图片内容延伸到状态栏下面。
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+        )
 
         val (sessionImages, _) = ImageGallerySession.snapshot()
         // 有匹配的图库会话时沿用其顺序；否则至少显示当前这一张。
@@ -56,19 +52,12 @@ class ImageActivity : ComponentActivity() {
         }
     }
 
-    // 先恢复系统栏再延迟结束，避免系统栏滑过文件列表。
+    // 系统栏不需要恢复，直接结束，保证返回立即跟手。
     private fun closeViewer() {
         // 防止返回键和系统手势同时触发重复结束。
         if (closing) return
         closing = true
-
-        WindowCompat.getInsetsController(window, window.decorView)
-            .show(WindowInsetsCompat.Type.systemBars())
-
-        window.decorView.postDelayed(
-            { finish() },
-            300L,
-        )
+        finish()
     }
 
     override fun finish() {
