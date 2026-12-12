@@ -11,7 +11,9 @@ import com.hierynomus.smbj.share.DiskShare
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 
 /**
@@ -30,6 +32,10 @@ object SmbSessionPool {
 
     private val pools = ConcurrentHashMap<PoolKey, ArrayDeque<PooledShare>>()
     private val semaphores = ConcurrentHashMap<PoolKey, Semaphore>()
+
+    // 目录枚举使用独立且稳定的 Share：不和图片下载抢连接，并保留目录租约缓存。
+    private val metadataShares = ConcurrentHashMap<PoolKey, PooledShare>()
+    private val metadataMutexes = ConcurrentHashMap<PoolKey, Mutex>()
 
     suspend fun <T> withShare(
         connection: SmbConnection,
@@ -52,10 +58,49 @@ object SmbSessionPool {
         }
     }
 
+    /**
+     * 目录枚举专用 Share。
+     * 同一连接固定复用一个 Share，从而更容易命中 SMB2 目录租约缓存。
+     */
+    suspend fun <T> withMetadataShare(
+        connection: SmbConnection,
+        block: (DiskShare) -> T,
+    ): T {
+        if (connection.share.isBlank()) {
+            throw IllegalStateException("该连接未设置共享名称，请先编辑连接")
+        }
+        val key = PoolKey.from(connection)
+        val mutex = metadataMutexes.computeIfAbsent(key) { Mutex() }
+        return mutex.withLock {
+            var pooled = metadataShares[key]
+            if (pooled != null && !pooled.share.isConnected) {
+                pooled.close()
+                metadataShares.remove(key, pooled)
+                pooled = null
+            }
+            if (pooled == null) {
+                pooled = open(connection)
+                metadataShares[key] = pooled
+            }
+
+            try {
+                block(pooled.share)
+            } finally {
+                // 连接被编辑/删除时，invalidate 会移出 map；正在执行的 Share 在此关闭。
+                if (metadataShares[key] !== pooled) {
+                    pooled.close()
+                }
+            }
+        }
+    }
+
     /** 编辑或删除连接时关闭该连接的闲置会话；正在使用的会在归还时关闭。 */
     fun invalidate(connectionId: String) {
-        val keys = pools.keys.filter { it.connectionId == connectionId }
+        val keys = (pools.keys + metadataShares.keys)
+            .filter { it.connectionId == connectionId }
+            .distinct()
         for (key in keys) {
+            metadataShares.remove(key)?.close()
             val deque = pools.remove(key) ?: continue
             synchronized(deque) {
                 while (deque.isNotEmpty()) {
@@ -117,6 +162,7 @@ object SmbSessionPool {
             .withTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .withSoTimeout(SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .withDialects(*dialects)
+            .withDirectoryLeasingEnabled(true)
             .build()
         val client = SMBClient(config)
         try {

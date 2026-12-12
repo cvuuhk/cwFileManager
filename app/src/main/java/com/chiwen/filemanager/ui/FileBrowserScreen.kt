@@ -32,9 +32,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -80,6 +82,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,6 +90,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -99,6 +103,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
@@ -152,6 +157,28 @@ private data class RemoteTransferState(
     val progress: Float?,
 )
 
+// 双页面缓冲中的一个页面：两个实例循环复用，同一时刻只有一页可见。
+// 不可见的那一页仍参与组合与布局，只是被移到屏幕外，因此切换时结构已经准备好。
+private class BrowserPage(initialPath: String) {
+    var path by mutableStateOf(initialPath)
+    var entries by mutableStateOf<List<BrowserEntry>>(emptyList())
+    var hasLoaded by mutableStateOf(false)
+    var errorMessage by mutableStateOf<String?>(null)
+    // 空白加载态；超过 150ms 才显示轻量提示。
+    var loading by mutableStateOf(false)
+    var showDelayedLoading by mutableStateOf(false)
+    // 缓存命中后的静默刷新，不展示任何加载 UI。
+    var backgroundRefreshing by mutableStateOf(false)
+    // 用户主动刷新：工具栏转圈与下拉指示器。
+    var userRefreshing by mutableStateOf(false)
+    var showPullRefreshIndicator by mutableStateOf(false)
+    var reloadToken by mutableIntStateOf(0)
+    // 由第二页面准备好并直接切换，切换后不重复请求同一目录。
+    var skipNextLoad by mutableStateOf(false)
+    val gridState = LazyGridState()
+    val listState = LazyListState()
+}
+
 private enum class FileSortOption(val label: String) {
     NAME("名称"),
     SIZE("大小"),
@@ -201,22 +228,34 @@ fun BrowserScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var preparingImage by remember { mutableStateOf(false) }
-    var currentPath by rememberSaveable(source.initialPath) {
+    // 上次可见目录：配置变更后回到原目录，而不是来源根目录。
+    var lastPath by rememberSaveable(source.initialPath) {
         mutableStateOf(source.initialPath)
     }
 
     var hasAccess by remember(source) {
         mutableStateOf(source.hasAccess(context))
     }
-    var entries by remember { mutableStateOf<List<BrowserEntry>>(emptyList()) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var isRefreshing by remember { mutableStateOf(false) }
-    // 只有下拉触发的刷新才显示顶部下拉指示器，工具栏按钮刷新不显示。
-    var showPullRefreshIndicator by remember { mutableStateOf(false) }
-    var hasLoaded by remember { mutableStateOf(false) }
-    var reloadToken by remember { mutableIntStateOf(0) }
+    // 两个页面循环复用：一个显示当前目录，另一个在屏幕外准备下一级目录。
+    val pages = remember(source) {
+        arrayOf(BrowserPage(lastPath), BrowserPage(lastPath))
+    }
+    var activeIndex by rememberSaveable(source) { mutableIntStateOf(0) }
+    val activePage = pages[activeIndex]
+    val currentPath = activePage.path
+    val entries = activePage.entries
+    // 目录级内存缓存：再次进入时先展示旧列表，再后台差异刷新。
+    val directoryCache = remember { mutableMapOf<String, List<BrowserEntry>>() }
+    // 第二页面正在准备的目标目录；准备好之前当前页保持不动。
+    var pendingPath by remember { mutableStateOf<String?>(null) }
+    // 第二页面准备超过 150ms 才提示，快速切换不闪烁。
+    var showPendingHint by remember { mutableStateOf(false) }
     var wasPaused by remember { mutableStateOf(false) }
+
+    // 记住当前目录，配置变更后用同一目录重建两个页面。
+    LaunchedEffect(activePage.path) {
+        lastPath = activePage.path
+    }
 
     var sortOption by rememberSaveable { mutableStateOf(FileSortOption.NAME) }
     var ascending by rememberSaveable { mutableStateOf(true) }
@@ -282,10 +321,13 @@ fun BrowserScreen(
 
     // 顶部按钮和下拉手势共用同一个刷新入口，避免重复并发读取目录。
     fun refreshDirectory(fromPull: Boolean = false) {
-        if (!hasAccess || isRefreshing || loading) return
-        isRefreshing = true
-        showPullRefreshIndicator = fromPull
-        reloadToken++
+        val page = pages[activeIndex]
+        if (!hasAccess || page.userRefreshing || page.loading || page.backgroundRefreshing) return
+        // 用户主动刷新当前目录时取消尚未切换的第二页面。
+        pendingPath = null
+        page.userRefreshing = true
+        page.showPullRefreshIndicator = fromPull
+        page.reloadToken++
     }
 
     // 布局和隐藏文件切换共用一个短时胶囊提示，不抖动也不触发触感。
@@ -295,13 +337,85 @@ fun BrowserScreen(
         if (actionHintText == text) actionHintText = null
     }
 
+    // 第二页面准备超过 150ms 才显示提示，快速切换不闪烁。
+    LaunchedEffect(pendingPath) {
+        if (pendingPath == null) {
+            showPendingHint = false
+        } else {
+            delay(150)
+            if (pendingPath != null) showPendingHint = true
+        }
+    }
+
+    // 把一个页面填成某个目录的最新列表；同一目录保留滚动位置，新目录回到顶部。
+    fun applyDirectory(
+        page: BrowserPage,
+        path: String,
+        loaded: List<BrowserEntry>,
+    ) {
+        val keepScroll = page.hasLoaded && page.path == path
+        page.path = path
+        page.entries = loaded
+        page.hasLoaded = true
+        page.errorMessage = null
+        page.loading = false
+        page.showDelayedLoading = false
+        page.backgroundRefreshing = false
+        page.userRefreshing = false
+        page.showPullRefreshIndicator = false
+        page.skipNextLoad = false
+        if (!keepScroll) {
+            page.gridState.requestScrollToItem(0)
+            page.listState.requestScrollToItem(0)
+        }
+        directoryCache[path] = loaded
+    }
+
+    // 第二页面预先读取并渲染子目录结构（不含缩略图），完成后再整体切换。
+    LaunchedEffect(source, pendingPath, hasAccess) {
+        val target = pendingPath ?: return@LaunchedEffect
+        if (!hasAccess) {
+            pendingPath = null
+            return@LaunchedEffect
+        }
+        val standby = pages[1 - activeIndex]
+        standby.loading = true
+        try {
+            val loaded = withContext(Dispatchers.IO) { source.list(target) }
+            if (pendingPath != target) return@LaunchedEffect
+            applyDirectory(standby, target, loaded)
+            // 已经拿到完整列表，切换后不再重复请求。
+            standby.skipNextLoad = true
+            // 让第二页面在屏幕外完成组合与布局，切换时直接呈现完整结构。
+            withFrameNanos { }
+            withFrameNanos { }
+            if (pendingPath != target) return@LaunchedEffect
+            pendingPath = null
+            activeIndex = 1 - activeIndex
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (pendingPath == target) {
+                pendingPath = null
+                standby.loading = false
+                Toast.makeText(
+                    context,
+                    "无法打开目录：${error.message ?: "读取失败"}",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasAccess = granted
-        isRefreshing = false
-        showPullRefreshIndicator = false
-        reloadToken++
+        val page = pages[activeIndex]
+        page.userRefreshing = false
+        page.backgroundRefreshing = false
+        page.showPullRefreshIndicator = false
+        page.reloadToken++
     }
 
     // SMB 页面进入时直接申请局域网权限；本地页面保留按钮引导。
@@ -328,11 +442,18 @@ fun BrowserScreen(
                         hasAccess = access
                         // 从看图页返回时保留已有列表；权限变化时仍需重新加载。
                         if (!skipReload || !access) {
-                            hasLoaded = false
-                            loading = true
-                            isRefreshing = false
-                            showPullRefreshIndicator = false
-                            reloadToken++
+                            val page = pages[activeIndex]
+                            page.errorMessage = null
+                            page.userRefreshing = false
+                            page.showPullRefreshIndicator = false
+                            if (page.entries.isEmpty()) {
+                                page.hasLoaded = false
+                                page.loading = true
+                            } else {
+                                // 已有内容时静默刷新，避免返回时列表闪烁。
+                                page.backgroundRefreshing = true
+                            }
+                            page.reloadToken++
                         }
                     }
                 }
@@ -346,52 +467,73 @@ fun BrowserScreen(
         }
     }
 
-    // 路径、权限或刷新令牌变化时重新读取目录。
-    LaunchedEffect(source, hasAccess, currentPath, reloadToken) {
+    // 当前可见页负责初次加载、主动刷新和缓存命中后的静默刷新。
+    LaunchedEffect(source, hasAccess, activeIndex, activePage.path, activePage.reloadToken) {
+        val page = activePage
         // 无权限时不访问文件系统，直接展示授权引导页。
         if (!hasAccess) {
-            entries = emptyList()
-            errorMessage = null
-            hasLoaded = false
-            loading = false
-            isRefreshing = false
-            showPullRefreshIndicator = false
+            page.entries = emptyList()
+            page.errorMessage = null
+            page.hasLoaded = false
+            page.loading = false
+            page.backgroundRefreshing = false
+            page.userRefreshing = false
+            page.showPullRefreshIndicator = false
+            page.showDelayedLoading = false
+            pendingPath = null
             return@LaunchedEffect
         }
 
-        // 首次加载或切换目录时清空内容；刷新时保留旧列表，只显示刷新指示器。
-        val initialLoad = !hasLoaded
+        // 第二页面已经准备好完整列表，切换后不再重复请求。
+        if (page.skipNextLoad) {
+            page.skipNextLoad = false
+            page.loading = false
+            page.backgroundRefreshing = false
+            page.userRefreshing = false
+            page.showPullRefreshIndicator = false
+            return@LaunchedEffect
+        }
+
+        val path = page.path
+        // 首次加载才显示空白加载态；已有列表时保留内容，等新结果回来做差异替换。
+        val initialLoad = !page.hasLoaded
         if (initialLoad) {
-            loading = true
-            hasLoaded = false
-            errorMessage = null
+            page.loading = true
+            page.errorMessage = null
         }
 
         try {
             // 本地或 SMB 目录读取统一放到 IO 线程。
-            val loaded = withContext(Dispatchers.IO) { source.list(currentPath) }
-            entries = loaded
-            errorMessage = null
+            val loaded = withContext(Dispatchers.IO) { source.list(path) }
+            if (page.path == path) {
+                page.entries = loaded
+                page.errorMessage = null
+                page.hasLoaded = true
+                directoryCache[path] = loaded
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            if (initialLoad) {
-                entries = emptyList()
-                errorMessage = error.message ?: "无法读取此目录"
-            } else {
-                // 刷新失败时保留当前列表，只提示错误，避免页面突然清空。
-                Toast.makeText(
-                    context,
-                    "刷新失败：${error.message ?: "无法读取此目录"}",
-                    Toast.LENGTH_SHORT,
-                ).show()
+            if (page.path == path) {
+                if (initialLoad || page.entries.isEmpty()) {
+                    page.entries = emptyList()
+                    page.errorMessage = error.message ?: "无法读取此目录"
+                    page.hasLoaded = true
+                } else if (!page.backgroundRefreshing) {
+                    // 用户主动刷新失败时提示；缓存命中的后台刷新失败保持静默。
+                    Toast.makeText(
+                        context,
+                        "刷新失败：${error.message ?: "无法读取此目录"}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
             }
         }
 
-        hasLoaded = true
-        loading = false
-        isRefreshing = false
-        showPullRefreshIndicator = false
+        page.loading = false
+        page.backgroundRefreshing = false
+        page.userRefreshing = false
+        page.showPullRefreshIndicator = false
     }
 
     // 只有目录内容、隐藏文件开关或排序条件变化时才重新过滤和排序。
@@ -405,22 +547,27 @@ fun BrowserScreen(
     }
     val sortLabel = "${sortOption.label}${if (ascending) " ↑" else " ↓"}"
 
-    val canGoUp = source.parentPath(currentPath) != null
-
-    // 切换目录前先清空旧列表，防止短暂显示上一个目录的内容。
+    // 进入目录：缓存命中时用第二页立即整体切换；没有缓存时由第二页先渲染再切换。
     fun openDirectory(path: String) {
-        entries = emptyList()
-        errorMessage = null
-        hasLoaded = false
-        loading = true
-        isRefreshing = false
-        showPullRefreshIndicator = false
-        currentPath = path
+        val standby = pages[1 - activeIndex]
+        val cached = directoryCache[path]
+        if (cached != null) {
+            pendingPath = null
+            applyDirectory(standby, path, cached)
+            // 切换后当前页会静默刷新这一个目录，不显示加载状态。
+            standby.backgroundRefreshing = true
+            activeIndex = 1 - activeIndex
+        } else {
+            // 无缓存：当前页面保持不动，在第二页面准备子目录结构，准备好后再切换。
+            pendingPath = path
+        }
     }
 
     // 到达入口根目录后返回上一页，否则先在目录树中向上。
     val navigateUp: () -> Unit = {
-        val parent = source.parentPath(currentPath)
+        // 返回时取消尚未完成的第二页面，避免它稍后切换页面。
+        pendingPath = null
+        val parent = source.parentPath(pages[activeIndex].path)
         if (parent != null) {
             openDirectory(parent)
         } else {
@@ -430,7 +577,8 @@ fun BrowserScreen(
 
     // 系统返回键与顶部返回按钮保持相同的“先上翻、再退出”行为。
     BackHandler {
-        val parent = source.parentPath(currentPath)
+        pendingPath = null
+        val parent = source.parentPath(pages[activeIndex].path)
         if (parent != null) {
             openDirectory(parent)
         } else {
@@ -638,7 +786,8 @@ fun BrowserScreen(
     fun openEntry(entry: BrowserEntry) {
         val localFile = entry.file
         when {
-            entry.isDirectory -> openDirectory(source.joinPath(currentPath, entry))
+            entry.isDirectory ->
+                openDirectory(source.joinPath(pages[activeIndex].path, entry))
             localFile == null -> {
                 // 远程文件默认点击直接打开，长按才显示下载操作。
                 if (source.supportsRemoteActions) {
@@ -649,6 +798,117 @@ fun BrowserScreen(
             ThumbnailSupport.isViewableImage(localFile) -> requestOpenImage(localFile)
             else -> requestOpenExternal(localFile)
         }
+    }
+
+    // 双指捏合实时调整列数：内容跟手缩放，列数始终限制在 5–8。
+    // 只挂在可见页的网格上，隐藏页不响应手势。
+    val gridPinchModifier = remember {
+        Modifier
+            .pointerInput(Unit) {
+                var lastBoundaryFeedbackAt = 0L
+
+                awaitEachGesture {
+                    var pinchActive = false
+                    var pinchStartColumns = gridColumns
+                    var totalZoom = 1f
+
+                    // 每次新手势都从当前列数开始计算，并取消上一次未结束的回弹动画。
+                    gridScaleJob?.cancel()
+                    liveGridScale = 1f
+                    awaitFirstDown(requireUnconsumed = false)
+
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+
+                            // 第二根手指落下才进入捏合状态，单指仍然用于滚动。
+                            if (pressedCount >= 2) {
+                                if (!pinchActive) {
+                                    pinchActive = true
+                                    gridZoomHintColumns = gridColumns
+                                }
+                            }
+
+                            if (pinchActive) {
+                                // 累计缩放限制在合理范围，防止异常事件造成列数突跳。
+                                totalZoom = (totalZoom * event.calculateZoom())
+                                    .coerceIn(0.2f, 5f)
+
+                                // 起始列数除以累计缩放得到目标列数，四舍五入后夹在 5–8。
+                                val rawColumns = pinchStartColumns / totalZoom
+                                val newColumns = rawColumns
+                                    .roundToInt()
+                                    .coerceIn(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS)
+
+                                // 列数变化立即生效，不等松手。
+                                if (newColumns != gridColumns) {
+                                    gridColumns = newColumns
+                                    gridZoomHintColumns = newColumns
+                                }
+
+                                // 用连续缩放抵消整数列跳变；到达边界后不再继续放大/缩小。
+                                liveGridScale = if (
+                                    rawColumns <= MIN_GRID_COLUMNS ||
+                                    rawColumns >= MAX_GRID_COLUMNS
+                                ) {
+                                    1f
+                                } else {
+                                    newColumns * totalZoom / pinchStartColumns
+                                }
+
+                                // 只有超出边界才给反馈，正常换列保持安静。
+                                if (rawColumns < MIN_GRID_COLUMNS - 0.05f ||
+                                    rawColumns > MAX_GRID_COLUMNS + 0.05f
+                                ) {
+                                    val now = System.currentTimeMillis()
+                                    // 500ms 冷却，避免持续捏合时连续震动。
+                                    if (now - lastBoundaryFeedbackAt > 500L) {
+                                        lastBoundaryFeedbackAt = now
+                                        haptics.performHapticFeedback(
+                                            HapticFeedbackType.TextHandleMove,
+                                        )
+                                        shakeHint()
+                                    }
+                                }
+
+                                event.changes.forEach { it.consume() }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        // 松手后才持久化最终列数，并把临时缩放回弹到 1x。
+                        if (pinchActive) {
+                            // 只有列数真正变化时才写偏好。
+                            if (gridColumns != pinchStartColumns) {
+                                preferences.edit()
+                                    .putInt(PREF_GRID_COLUMNS, gridColumns)
+                                    .apply()
+                            }
+
+                            gridZoomHintColumns = null
+                            hintShakeJob?.cancel()
+
+                            val startScale = liveGridScale
+                            gridScaleJob = scope.launch {
+                                animate(
+                                    initialValue = startScale,
+                                    targetValue = 1f,
+                                    animationSpec = tween(durationMillis = 180),
+                                ) { value, _ ->
+                                    liveGridScale = value
+                                }
+                                liveGridScale = 1f
+                            }
+                        } else {
+                            gridZoomHintColumns = null
+                        }
+                    }
+                }
+            }
+            .graphicsLayer {
+                scaleX = liveGridScale
+                scaleY = liveGridScale
+            }
     }
 
     Scaffold(
@@ -684,9 +944,9 @@ fun BrowserScreen(
                     // 刷新按钮紧邻布局切换按钮，放在其左侧。
                     IconButton(
                         onClick = { refreshDirectory() },
-                        enabled = hasAccess && !isRefreshing && !loading,
+                        enabled = hasAccess && !activePage.userRefreshing && !activePage.loading,
                     ) {
-                        if (isRefreshing) {
+                        if (activePage.userRefreshing) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(20.dp),
                                 strokeWidth = 2.dp,
@@ -795,215 +1055,43 @@ fun BrowserScreen(
             )
         },
     ) { padding ->
-        // 按权限、加载、错误、空目录的优先级决定页面内容。
-        when {
-            !hasAccess -> PermissionContent(
-                title = source.permissionTitle,
-                message = source.permissionMessage,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                onRequest = {
-                    source.requestAccess(context) { permission ->
-                        permissionLauncher.launch(permission)
-                    }
-                },
-            )
-
-            loading || !hasLoaded -> Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-            )
-
-            errorMessage != null -> ErrorContent(
-                message = errorMessage.orEmpty(),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-            )
-
-            sortedEntries.isEmpty() -> Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-            ) {
-                PullToRefreshBox(
-                    isRefreshing = showPullRefreshIndicator,
-                    onRefresh = { refreshDirectory(fromPull = true) },
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+        ) {
+            if (!hasAccess) {
+                PermissionContent(
+                    title = source.permissionTitle,
+                    message = source.permissionMessage,
                     modifier = Modifier.fillMaxSize(),
-                ) {
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        item {
-                            EmptyDirectoryContent(
-                                directoryPath = source.displayPath(currentPath),
-                                modifier = Modifier.fillParentMaxSize(),
-                            )
+                    onRequest = {
+                        source.requestAccess(context) { permission ->
+                            permissionLauncher.launch(permission)
                         }
+                    },
+                )
+            } else {
+                // 两个页面循环复用：可见页显示在屏幕内，另一页移到屏幕外提前渲染结构。
+                pages.forEachIndexed { index, page ->
+                    key(index) {
+                        BrowserPageLayer(
+                            page = page,
+                            visible = index == activeIndex,
+                            source = source,
+                            isGrid = isGrid,
+                            gridColumns = gridColumns,
+                            gridGestureModifier = gridPinchModifier,
+                            sortLabel = sortLabel,
+                            showHiddenFiles = showHiddenFiles,
+                            sortOption = sortOption,
+                            ascending = ascending,
+                            onOpenEntry = { entry -> openEntry(entry) },
+                            onLongClickEntry = { entry -> remoteActionEntry = entry },
+                            onRefreshFromPull = { refreshDirectory(fromPull = true) },
+                        )
                     }
                 }
-                actionHintText?.let { text ->
-                    HintCapsule(
-                        text = text,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 16.dp),
-                    )
-                }
-            }
-
-            // 网格和列表共享同一份排序结果，仅呈现方式不同。
-            else -> if (isGrid) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(padding),
-                ) {
-                    PullToRefreshBox(
-                        isRefreshing = showPullRefreshIndicator,
-                        onRefresh = { refreshDirectory(fromPull = true) },
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        // 双指捏合实时调整列数：内容跟手缩放，列数始终限制在 5–8。
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(gridColumns),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(Unit) {
-                                    var lastBoundaryFeedbackAt = 0L
-
-                                    awaitEachGesture {
-                                        var pinchActive = false
-                                        var pinchStartColumns = gridColumns
-                                        var totalZoom = 1f
-
-                                        // 每次新手势都从当前列数开始计算，并取消上一次未结束的回弹动画。
-                                        gridScaleJob?.cancel()
-                                        liveGridScale = 1f
-                                        awaitFirstDown(requireUnconsumed = false)
-
-                                        try {
-                                            do {
-                                                val event = awaitPointerEvent()
-                                                val pressedCount = event.changes.count { it.pressed }
-
-                                                // 第二根手指落下才进入捏合状态，单指仍然用于滚动。
-                                                if (pressedCount >= 2) {
-                                                    if (!pinchActive) {
-                                                        pinchActive = true
-                                                        gridZoomHintColumns = gridColumns
-                                                    }
-                                                }
-
-                                                if (pinchActive) {
-                                                    // 累计缩放限制在合理范围，防止异常事件造成列数突跳。
-                                                    totalZoom = (totalZoom * event.calculateZoom())
-                                                        .coerceIn(0.2f, 5f)
-
-                                                    // 起始列数除以累计缩放得到目标列数，四舍五入后夹在 5–8。
-                                                    val rawColumns = pinchStartColumns / totalZoom
-                                                    val newColumns = rawColumns
-                                                        .roundToInt()
-                                                        .coerceIn(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS)
-
-                                                    // 列数变化立即生效，不等松手。
-                                                    if (newColumns != gridColumns) {
-                                                        gridColumns = newColumns
-                                                        gridZoomHintColumns = newColumns
-                                                    }
-
-                                                    // 用连续缩放抵消整数列跳变；到达边界后不再继续放大/缩小。
-                                                    liveGridScale = if (
-                                                        rawColumns <= MIN_GRID_COLUMNS ||
-                                                        rawColumns >= MAX_GRID_COLUMNS
-                                                    ) {
-                                                        1f
-                                                    } else {
-                                                        newColumns * totalZoom / pinchStartColumns
-                                                    }
-
-                                                    // 只有超出边界才给反馈，正常换列保持安静。
-                                                    if (rawColumns < MIN_GRID_COLUMNS - 0.05f ||
-                                                        rawColumns > MAX_GRID_COLUMNS + 0.05f
-                                                    ) {
-                                                        val now = System.currentTimeMillis()
-                                                        // 500ms 冷却，避免持续捏合时连续震动。
-                                                        if (now - lastBoundaryFeedbackAt > 500L) {
-                                                            lastBoundaryFeedbackAt = now
-                                                            haptics.performHapticFeedback(
-                                                                HapticFeedbackType.TextHandleMove,
-                                                            )
-                                                            shakeHint()
-                                                        }
-                                                    }
-
-                                                    event.changes.forEach { it.consume() }
-                                                }
-                                            } while (event.changes.any { it.pressed })
-                                        } finally {
-                                            // 松手后才持久化最终列数，并把临时缩放回弹到 1x。
-                                            if (pinchActive) {
-                                                // 只有列数真正变化时才写偏好。
-                                                if (gridColumns != pinchStartColumns) {
-                                                    preferences.edit()
-                                                        .putInt(PREF_GRID_COLUMNS, gridColumns)
-                                                        .apply()
-                                                }
-
-                                                gridZoomHintColumns = null
-                                                hintShakeJob?.cancel()
-
-                                                val startScale = liveGridScale
-                                                gridScaleJob = scope.launch {
-                                                    animate(
-                                                        initialValue = startScale,
-                                                        targetValue = 1f,
-                                                        animationSpec = tween(durationMillis = 180),
-                                                    ) { value, _ ->
-                                                        liveGridScale = value
-                                                    }
-                                                    liveGridScale = 1f
-                                                }
-                                            } else {
-                                                gridZoomHintColumns = null
-                                            }
-                                        }
-                                    }
-                                }
-                                .graphicsLayer {
-                                    scaleX = liveGridScale
-                                    scaleY = liveGridScale
-                                },
-                            contentPadding = PaddingValues(16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
-                                BrowserHeader(
-                                    count = sortedEntries.size,
-                                    sortLabel = sortLabel,
-                                )
-                            }
-                            gridItems(
-                                items = sortedEntries,
-                                key = { it.name },
-                            ) { entry ->
-                                GridFileItem(
-                                    entry = entry,
-                                    source = source,
-                                    parentPath = currentPath,
-                                    onOpen = { openEntry(entry) },
-                                    onLongClick = if (
-                                        entry.file == null && source.supportsRemoteActions
-                                    ) {
-                                        { remoteActionEntry = entry }
-                                    } else {
-                                        null
-                                    },
-                                )
-                            }
-                        }
-                    }
 
                 // 缩放期间叠加白色遮罩，只做视觉弱化，不拦截触摸。
                 if (gridOverlayAlpha > 0.001f) {
@@ -1011,6 +1099,15 @@ fun BrowserScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(Color.White.copy(alpha = gridOverlayAlpha)),
+                    )
+                }
+
+                // 首次加载或第二页准备超过 150ms 才显示轻量提示。
+                if (activePage.showDelayedLoading || showPendingHint) {
+                    LoadingHint(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 16.dp),
                     )
                 }
 
@@ -1036,58 +1133,9 @@ fun BrowserScreen(
                             .padding(top = 16.dp),
                     )
                 }
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(padding),
-                ) {
-                    PullToRefreshBox(
-                        isRefreshing = showPullRefreshIndicator,
-                        onRefresh = { refreshDirectory(fromPull = true) },
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            item {
-                                BrowserHeader(
-                                    count = sortedEntries.size,
-                                    sortLabel = sortLabel,
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                                )
-                            }
-                            items(items = sortedEntries, key = { it.name }) { entry ->
-                                FileRow(
-                                    entry = entry,
-                                    source = source,
-                                    parentPath = currentPath,
-                                    onOpen = { openEntry(entry) },
-                                    onLongClick = if (
-                                        entry.file == null && source.supportsRemoteActions
-                                    ) {
-                                        { remoteActionEntry = entry }
-                                    } else {
-                                        null
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    actionHintText?.let { text ->
-                        HintCapsule(
-                            text = text,
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 16.dp),
-                        )
-                    }
-                }
             }
         }
     }
-
     remoteActionEntry?.let { entry ->
         AlertDialog(
             onDismissRequest = { remoteActionEntry = null },
@@ -1180,6 +1228,186 @@ fun BrowserScreen(
                 }
             },
         )
+    }
+}
+
+// 单个目录页面：可见页在屏幕内正常显示；另一页整体移到屏幕外，
+// 跳过缩略图，只预先完成条目结构的组合与布局，切换时无需再等。
+@Composable
+private fun BrowserPageLayer(
+    page: BrowserPage,
+    visible: Boolean,
+    source: BrowserSource,
+    isGrid: Boolean,
+    gridColumns: Int,
+    gridGestureModifier: Modifier,
+    sortLabel: String,
+    showHiddenFiles: Boolean,
+    sortOption: FileSortOption,
+    ascending: Boolean,
+    onOpenEntry: (BrowserEntry) -> Unit,
+    onLongClickEntry: (BrowserEntry) -> Unit,
+    onRefreshFromPull: () -> Unit,
+) {
+    // 无缓存目录超过 150ms 才显示轻量加载提示，避免快速切换时闪烁。
+    LaunchedEffect(page.loading, page.path) {
+        if (page.loading) {
+            delay(150)
+            if (page.loading) page.showDelayedLoading = true
+        } else {
+            page.showDelayedLoading = false
+        }
+    }
+
+    val sortedEntries = remember(page.entries, showHiddenFiles, sortOption, ascending) {
+        val visibleEntries = if (showHiddenFiles) {
+            page.entries
+        } else {
+            page.entries.filterNot { it.name.startsWith(".") }
+        }
+        sortEntries(visibleEntries, sortOption, ascending)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            // 隐藏页整体移出屏幕：不显示也不接收触摸，但仍参与组合与布局。
+            .graphicsLayer {
+                translationX = if (visible) 0f else size.width
+                alpha = if (visible) 1f else 0f
+            }
+            // 隐藏页不参与无障碍遍历，避免读屏重复朗读两份目录。
+            .then(if (visible) Modifier else Modifier.clearAndSetSemantics { }),
+    ) {
+        when {
+            // 空白加载态由外层统一的轻量提示表达。
+            page.entries.isEmpty() && (page.loading || !page.hasLoaded) -> Unit
+
+            page.errorMessage != null -> ErrorContent(
+                message = page.errorMessage.orEmpty(),
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            sortedEntries.isEmpty() -> PullToRefreshBox(
+                isRefreshing = page.showPullRefreshIndicator,
+                onRefresh = onRefreshFromPull,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    item {
+                        EmptyDirectoryContent(
+                            directoryPath = source.displayPath(page.path),
+                            modifier = Modifier.fillParentMaxSize(),
+                        )
+                    }
+                }
+            }
+
+            isGrid -> PullToRefreshBox(
+                isRefreshing = page.showPullRefreshIndicator,
+                onRefresh = onRefreshFromPull,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(gridColumns),
+                    state = page.gridState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        // 只有可见页响应捏合，隐藏页保持纯渲染。
+                        .then(if (visible) gridGestureModifier else Modifier),
+                    contentPadding = PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        BrowserHeader(
+                            count = sortedEntries.size,
+                            sortLabel = sortLabel,
+                        )
+                    }
+                    gridItems(
+                        items = sortedEntries,
+                        key = { it.name },
+                    ) { entry ->
+                        GridFileItem(
+                            entry = entry,
+                            source = source,
+                            parentPath = page.path,
+                            loadThumbnails = visible,
+                            onOpen = { onOpenEntry(entry) },
+                            onLongClick = if (
+                                entry.file == null && source.supportsRemoteActions
+                            ) {
+                                { onLongClickEntry(entry) }
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                }
+            }
+
+            else -> PullToRefreshBox(
+                isRefreshing = page.showPullRefreshIndicator,
+                onRefresh = onRefreshFromPull,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                LazyColumn(
+                    state = page.listState,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    item {
+                        BrowserHeader(
+                            count = sortedEntries.size,
+                            sortLabel = sortLabel,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                        )
+                    }
+                    items(items = sortedEntries, key = { it.name }) { entry ->
+                        FileRow(
+                            entry = entry,
+                            source = source,
+                            parentPath = page.path,
+                            loadThumbnails = visible,
+                            onOpen = { onOpenEntry(entry) },
+                            onLongClick = if (
+                                entry.file == null && source.supportsRemoteActions
+                            ) {
+                                { onLongClickEntry(entry) }
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoadingHint(modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        tonalElevation = 2.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "正在加载…",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -1302,6 +1530,7 @@ private fun FileThumbnail(
     source: BrowserSource,
     parentPath: String,
     sizePx: Int,
+    loadThumbnails: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1317,13 +1546,16 @@ private fun FileThumbnail(
         mutableStateOf<File?>(null)
     }
     // SMB 图片 / PDF / APK 先下载到预览缓存，再复用本地缩略图管线。
+    // 屏幕外预渲染的页面只画结构，等切换为可见页后再加载缩略图。
     LaunchedEffect(
+        loadThumbnails,
         entry.name,
         entry.sizeBytes,
         entry.lastModifiedMillis,
         parentPath,
         source,
     ) {
+        if (!loadThumbnails) return@LaunchedEffect
         remotePreviewFile = if (entry.file == null && source.supportsRemoteActions) {
             withContext(Dispatchers.IO) {
                 source.previewFile(entry, parentPath)
@@ -1332,7 +1564,7 @@ private fun FileThumbnail(
             null
         }
     }
-    val file = entry.file ?: remotePreviewFile
+    val file = if (loadThumbnails) entry.file ?: remotePreviewFile else null
     val glideThumbnail = if (file != null) rememberGlideThumbnail(file, sizePx) else null
     var documentThumbnail by remember(
         file?.absolutePath,
@@ -1381,6 +1613,7 @@ private fun GridFileItem(
     entry: BrowserEntry,
     source: BrowserSource,
     parentPath: String,
+    loadThumbnails: Boolean = true,
     onOpen: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1402,6 +1635,7 @@ private fun GridFileItem(
                 source = source,
                 parentPath = parentPath,
                 sizePx = 400,
+                loadThumbnails = loadThumbnails,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1f),
@@ -1427,6 +1661,7 @@ private fun FileRow(
     entry: BrowserEntry,
     source: BrowserSource,
     parentPath: String,
+    loadThumbnails: Boolean = true,
     onOpen: () -> Unit,
     onLongClick: (() -> Unit)? = null,
 ) {
@@ -1447,6 +1682,7 @@ private fun FileRow(
             source = source,
             parentPath = parentPath,
             sizePx = 160,
+            loadThumbnails = loadThumbnails,
             modifier = Modifier.size(44.dp),
         )
         Spacer(Modifier.width(14.dp))

@@ -129,7 +129,7 @@ class SmbRepository(private val context: Context) {
 
         try {
             SmbListResult.Success(
-                SmbSessionPool.withShare(connection) { share ->
+                SmbSessionPool.withMetadataShare(connection) { share ->
                     listShare(share, path)
                 },
             )

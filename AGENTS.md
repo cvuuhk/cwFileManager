@@ -89,7 +89,7 @@ app/src/main/java/com/chiwen/filemanager/
 ├── MainActivity.kt                     # 入口 Activity，edge-to-edge + 主题
 ├── data/
 │   ├── SmbConnection.kt                # 连接数据模型、版本枚举
-│   ├── SmbSessionPool.kt               # SMBClient / Session / DiskShare 连接池、会话复用、闲置回收
+│   ├── SmbSessionPool.kt               # 数据连接池 + 目录枚举专用 Share、会话复用、租约缓存
 │   └── SmbRepository.kt                # DataStore 读写、SMBJ 认证测试、目录列表、文件下载、旧数据迁移
 ├── ui/
 │   ├── CwFileManagerApp.kt             # NavHost、路由、无转场导航、启动看图 Activity
@@ -151,8 +151,9 @@ Compose Screen
 - 数据模型：`SmbConnection(displayName, host, port, username, password, share, version, id)`，默认端口 445。
 - 存储：DataStore Preferences，文件 `smb_connection`，键 `connections`，值为 JSON 数组；同时兼容旧版单连接键，读取后会在下次写入时清理旧键。
 - 认证：使用 SMBJ 真实 `connect + authenticate`；填写共享名时额外 `connectShare` 后立即关闭，只验证访问权限，**不读写任何文件**。
-- 目录浏览：点击首页连接卡片进入 `SmbBrowserScreen`，加载连接后通过 `SmbBrowserSource` 复用 `BrowserScreen`；`listDirectory` 通过连接池中的 `DiskShare` 读取共享目录，布局、排序、隐藏文件、刷新和网格捏合与本地浏览一致。
-- 连接池：`SmbSessionPool` 按连接配置复用 `SMBClient / Session / DiskShare`，同配置最多 10 个池化 Share；每次操作独占租用一个 Share，闲置 5 分钟回收；编辑或删除连接时关闭该连接的池化会话；AUTO 协商仍在建池时回退 SMB2。
+- 目录浏览：点击首页连接卡片进入 `SmbBrowserScreen`，加载连接后通过 `SmbBrowserSource` 复用 `BrowserScreen`；`listDirectory` 使用独立的 metadata Share 读取目录，不与图片下载复用连接，从而保留 SMB2 目录租约缓存并避免目录列表排在下载任务后面。
+- 双页面缓冲：`BrowserScreen` 复用两个页面实例循环切换。当前页显示时，另一页被移到屏幕外，只组合与布局下一级目录的结构（不加载缩略图）；准备好后整体切换标题、列表与滚动位置，切换本身不重绘、不闪烁。目录缓存 `directoryCache` 按路径保存已加载列表：命中时第二页立即切换并静默刷新；未命中时当前页保持不动，超过 150ms 才显示轻量“正在加载…”提示。返回上一级或重新进入刚访问过的目录会复用另一页的列表和滚动位置。
+- 连接池：`SmbSessionPool` 的数据池按连接配置复用 `SMBClient / Session / DiskShare`，最多 10 个数据 Share；目录枚举另有一个长期 metadata Share；数据 Share 独占租用、闲置 5 分钟回收；编辑或删除连接时关闭对应池化会话；AUTO 协商仍在建池时回退 SMB2。
 - 远程文件：图片 / PDF / APK 首次缩略图会完整下载到 `cache/smb_previews`（上限 2GB，最多 10 个并发），再复用本地 Glide / 文档缩略图管线；缓存命中直接返回，不占用下载许可；点击远程文件默认直接打开，长按显示打开 / 下载操作框；打开时复用预览缓存或下载到 `cache/smb_open`，下载保存到公共下载目录（无权限时回退应用外部目录）。
 - 超时：认证测试使用 5 秒独立 `SMBClient`；连接池建连/请求超时 15 秒，Socket 读取超时 120 秒。
 - 版本策略：
@@ -241,6 +242,7 @@ Compose Screen
 ### 6.7 动效与系统栏
 
 - `NavHost` 的进入 / 退出 / pop 转场全部为 `None`。
+- 目录切换是双页面整体替换，没有滑动、淡入或缩放缓动，只在结构就绪后直接换页。
 - 看图 Activity 的系统栏始终显示且透明，返回直接结束，不再做系统栏恢复动画。
 - 网格缩放遮罩、提示抖动、回弹均为短时动画（120–180ms），不引入页面级转场。
 - 除网格边界外，不新增触感反馈。
@@ -284,6 +286,7 @@ Compose Screen
 - SMB 多连接增删改、真实 SMB2 / SMB3 认证、AUTO 回退、方言提示。
 - SMB 共享目录浏览，支持进入子目录、返回上级和刷新。
 - SMB 连接池复用 Session / Share，减少重复 Negotiate、认证和 Tree Connect。
+- 目录枚举使用独立 metadata Share，并配合双页面缓冲、目录内存缓存、SMB2 目录租约、缓存命中静默刷新和 150ms 延迟加载提示。
 - SMB 远程缩略图（图片 / PDF / APK）、下载后打开、保存到本地下载目录。
 - 其他格式文件的外部打开、应用选择与默认应用记忆。
 
@@ -312,7 +315,7 @@ Compose Screen
 6. 双指缩放时列数实时变化、提示同步、松手回弹；到 5 / 8 列时抖动并轻微震动；正常切换列数不震动。
 7. 打开图片：无黑屏闪烁；状态栏/导航栏始终显示且透明浮在图片上；左右翻页、双指缩放、双击缩放 / 复位正常；返回立即完成且无转场。
 8. 打开非图片文件：首次出现应用选择框；“仅一次”不记忆；“始终”后再次打开直接进入；卸载目标应用或使 Component 失效后能回到选择框。
-9. SMB：新增、编辑、删除（两次确认）、连接测试成功提示包含方言；点击连接卡片能进入共享根目录，子目录可进入/返回，刷新可用；AUTO 在仅支持 SMB2 的服务端能回退；Android 17 上会先申请局域网权限。
+9. SMB：新增、编辑、删除（两次确认）、连接测试成功提示包含方言；点击连接卡片能进入共享根目录，子目录可进入/返回，刷新可用；进入子目录时当前页保持到新结构准备好后再整体切换，返回上一级能复用列表和滚动位置；AUTO 在仅支持 SMB2 的服务端能回退；Android 17 上会先申请局域网权限。
 10. 全程不要清除应用数据，避免丢失已保存连接与布局设置。
 
 测试请使用无敏感信息的临时服务器、临时账号与占位文件；不要把真实凭据、内网地址、设备标识或个人目录写进代码、文档、截图或提交记录。
