@@ -109,7 +109,7 @@ fun SmbConnectionDialog(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
                 .widthIn(max = 600.dp)
-                .heightIn(max = 720.dp),
+                .heightIn(max = 840.dp),
             shape = RoundedCornerShape(28.dp),
             tonalElevation = 6.dp,
         ) {
@@ -142,7 +142,16 @@ fun SmbConnectionDialog(
                         modifier = Modifier.weight(1f),
                         label = { Text("主机") },
                         placeholder = { Text("NAS 地址或主机名") },
-                        supportingText = { Text("例如 192.168.1.101") },
+                        isError = validationError != null && host.isBlank(),
+                        supportingText = {
+                            Text(
+                                if (validationError != null && host.isBlank()) {
+                                    "主机为必填项"
+                                } else {
+                                    "例如 192.168.1.101"
+                                },
+                            )
+                        },
                         singleLine = true,
                     )
                     OutlinedTextField(
@@ -284,13 +293,6 @@ fun SmbConnectionDialog(
                         Text("取消")
                     }
                 }
-
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "连接测试会进行 SMB 登录认证，不会读取、修改或删除文件。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }

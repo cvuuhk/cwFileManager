@@ -27,15 +27,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -44,15 +39,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -189,20 +182,13 @@ private fun HomeContent(
             },
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            LargeTopAppBar(
+            TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = "螭吻",
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "SMB 高速文件管理",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        text = "螭吻文件管理器",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
                 },
                 actions = {
                     IconButton(onClick = onResetPendingDelete) {
@@ -220,9 +206,9 @@ private fun HomeContent(
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                onClick = onResetPendingDelete,
+                onClick = onAddSmbClick,
                 icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-                text = { Text("新建") },
+                text = { Text("添加 SMB 连接") },
             )
         },
     ) { innerPadding ->
@@ -237,9 +223,11 @@ private fun HomeContent(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             item { StorageCard() }
-            item { SectionHeader(title = "SMB / NAS", hint = "传输性能优先") }
+            item { SectionHeader(title = "本地") }
+            item { LocalShortcuts(onItemClick = onResetPendingDelete) }
+            item { SectionHeader(title = "SMB / NAS") }
             if (connections.isEmpty()) {
-                item { EmptySmbCard(onAddClick = onAddSmbClick) }
+                item { EmptySmbCard() }
             } else {
                 items(items = connections, key = { it.id }) { connection ->
                     SmbConnectionCard(
@@ -249,10 +237,7 @@ private fun HomeContent(
                         onDelete = { onDeleteSmbClick(connection) },
                     )
                 }
-                item { AddSmbButton(onClick = onAddSmbClick) }
             }
-            item { SectionHeader(title = "快捷访问") }
-            item { CategoryGrid(onItemClick = onResetPendingDelete) }
         }
     }
 }
@@ -315,7 +300,7 @@ private fun StorageCard() {
 }
 
 @Composable
-private fun EmptySmbCard(onAddClick: () -> Unit) {
+private fun EmptySmbCard() {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -345,31 +330,7 @@ private fun EmptySmbCard(onAddClick: () -> Unit) {
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text(
-                        text = "添加 NAS 共享，开始高速传输",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
-            }
-            Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Tag("SMB2 / SMB3")
-                Tag("多通道")
-                Tag("断点续传")
-            }
-            Spacer(Modifier.height(16.dp))
-            FilledTonalButton(
-                onClick = onAddClick,
-                modifier = Modifier.align(Alignment.End),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("添加 SMB 连接")
             }
         }
     }
@@ -482,131 +443,87 @@ private fun SmbConnectionCard(
 }
 
 @Composable
-private fun AddSmbButton(onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
-    ) {
-        FilledTonalButton(onClick = onClick) {
-            Icon(
-                imageVector = Icons.Rounded.Add,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text("添加 SMB 连接")
-        }
-    }
-}
-
-@Composable
-private fun Tag(text: String) {
-    Surface(
-        shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-    ) {
-        Text(
-            text = text,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-private data class Category(
-    val label: String,
-    val icon: ImageVector,
-    val tint: Color,
-)
-
-private val categories = listOf(
-    Category("图片", Icons.Rounded.Image, Color(0xFF00897B)),
-    Category("视频", Icons.Rounded.Movie, Color(0xFF5E35B1)),
-    Category("音频", Icons.Rounded.MusicNote, Color(0xFFEF6C00)),
-    Category("文档", Icons.Rounded.Description, Color(0xFF1E88E5)),
-    Category("下载", Icons.Rounded.Download, Color(0xFF43A047)),
-    Category("应用", Icons.Rounded.Apps, Color(0xFFD81B60)),
-)
-
-@Composable
-private fun CategoryGrid(onItemClick: () -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        categories.chunked(3).forEach { rowItems ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                rowItems.forEach { category ->
-                    CategoryItem(
-                        category = category,
-                        onClick = onItemClick,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                repeat(3 - rowItems.size) {
-                    Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CategoryItem(
-    category: Category,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
+private fun LocalShortcuts(onItemClick: () -> Unit) {
     Card(
-        modifier = modifier.clickable(onClick = onClick),
-        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface,
         ),
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(category.tint.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = category.icon,
-                    contentDescription = null,
-                    tint = category.tint,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = category.label,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Medium,
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 20.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LocalShortcutItem(
+                label = "主存",
+                icon = Icons.Rounded.Storage,
+                tint = Color(0xFF1E88E5),
+                onClick = onItemClick,
+            )
+            LocalShortcutItem(
+                label = "下载",
+                icon = Icons.Rounded.Download,
+                tint = Color(0xFF43A047),
+                onClick = onItemClick,
+            )
+            LocalShortcutItem(
+                label = "回收站",
+                icon = Icons.Rounded.DeleteOutline,
+                tint = Color(0xFFE53935),
+                onClick = onItemClick,
             )
         }
     }
 }
 
 @Composable
-private fun SectionHeader(title: String, hint: String? = null) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Spacer(Modifier.weight(1f))
-        if (hint != null) {
-            Text(
-                text = hint,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+private fun LocalShortcutItem(
+    label: String,
+    icon: ImageVector,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 24.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(tint.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(26.dp),
             )
         }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Medium,
+        )
     }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+    )
 }
 
 @Preview(showBackground = true, widthDp = 800, heightDp = 1200)
