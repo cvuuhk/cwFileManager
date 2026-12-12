@@ -3,6 +3,8 @@ package com.chiwen.filemanager.ui
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
+import android.os.StatFs
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -49,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,11 +68,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.chiwen.filemanager.data.SmbConnection
 import com.chiwen.filemanager.data.SmbVersion
 import com.chiwen.filemanager.ui.theme.ChiwenTheme
+import java.util.Locale
+import kotlin.math.roundToInt
 
 // 首页负责本地入口导航，以及 SMB 连接的增删改和连接测试。
 @Composable
@@ -267,9 +275,22 @@ private fun HomeContent(
     }
 }
 
-// 存储容量目前是静态占位，尚未接入实际空间统计。
+// 内部存储容量与占用比例，数据来自 /data 分区的 StatFs。
 @Composable
 private fun StorageCard() {
+    val stats = rememberInternalStorageStats()
+    val hasStorageData = stats.totalBytes > 0L
+    val storageSummary = if (hasStorageData) {
+        "${formatStorageSize(stats.usedBytes)} 已用 / ${formatStorageSize(stats.totalBytes)}"
+    } else {
+        "无法读取存储信息"
+    }
+    val percentText = if (hasStorageData) {
+        "${(stats.usedFraction * 100).roundToInt()}%"
+    } else {
+        "--"
+    }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -300,20 +321,20 @@ private fun StorageCard() {
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "77 GB 已用 / 512 GB",
+                        text = storageSummary,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Text(
-                    text = "17%",
+                    text = percentText,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                 )
             }
             Spacer(Modifier.height(16.dp))
             LinearProgressIndicator(
-                progress = { 0.17f },
+                progress = { stats.usedFraction },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(6.dp)
@@ -324,6 +345,53 @@ private fun StorageCard() {
         }
     }
 }
+
+private data class InternalStorageStats(
+    val usedBytes: Long,
+    val totalBytes: Long,
+) {
+    val usedFraction: Float
+        get() = if (totalBytes > 0L) {
+            (usedBytes.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+}
+
+// 与 cx 的做法一致：读取 /data 分区，已用 = 总容量 - 可用容量。
+private fun readInternalStorageStats(): InternalStorageStats = runCatching {
+    val statFs = StatFs(Environment.getDataDirectory().absolutePath)
+    val totalBytes = statFs.totalBytes
+    val availableBytes = statFs.availableBytes
+    InternalStorageStats(
+        usedBytes = (totalBytes - availableBytes).coerceAtLeast(0L),
+        totalBytes = totalBytes,
+    )
+}.getOrElse {
+    InternalStorageStats(usedBytes = 0L, totalBytes = 0L)
+}
+
+@Composable
+private fun rememberInternalStorageStats(): InternalStorageStats {
+    var stats by remember { mutableStateOf(readInternalStorageStats()) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                stats = readInternalStorageStats()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    return stats
+}
+
+// 存储容量按十进制 GB 展示，与系统设置中的容量口径更接近。
+private fun formatStorageSize(bytes: Long): String =
+    String.format(Locale.getDefault(), "%.1f GB", bytes / 1_000_000_000.0)
 
 @Composable
 private fun EmptySmbCard() {
