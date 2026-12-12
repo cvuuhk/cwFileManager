@@ -26,6 +26,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -62,6 +63,8 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ViewList
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -89,7 +92,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -100,10 +102,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -120,19 +126,17 @@ import com.chiwen.filemanager.util.ThumbnailSupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
-
-private val browserDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
 
 private const val BROWSER_PREFERENCES = "browser_preferences"
 private const val PREF_IS_GRID = "is_grid"
 private const val PREF_GRID_COLUMNS = "grid_columns"
+private const val PREF_SHOW_HIDDEN = "show_hidden"
 private const val MIN_GRID_COLUMNS = 5
 private const val MAX_GRID_COLUMNS = 8
 private const val DEFAULT_GRID_COLUMNS = 5
@@ -210,6 +214,10 @@ fun FileBrowserScreen(
                 .coerceIn(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
         )
     }
+    var showHiddenFiles by rememberSaveable {
+        mutableStateOf(preferences.getBoolean(PREF_SHOW_HIDDEN, true))
+    }
+    var actionHintText by remember { mutableStateOf<String?>(null) }
 
     var liveGridScale by remember { mutableFloatStateOf(1f) }
     var gridScaleJob by remember { mutableStateOf<Job?>(null) }
@@ -253,6 +261,13 @@ fun FileBrowserScreen(
         isRefreshing = true
         showPullRefreshIndicator = fromPull
         reloadToken++
+    }
+
+    // 布局和隐藏文件切换共用一个短时胶囊提示，不抖动也不触发触感。
+    LaunchedEffect(actionHintText) {
+        val text = actionHintText ?: return@LaunchedEffect
+        delay(1_000)
+        if (actionHintText == text) actionHintText = null
     }
 
     val legacyPermissionLauncher = rememberLauncherForActivityResult(
@@ -340,9 +355,14 @@ fun FileBrowserScreen(
         showPullRefreshIndicator = false
     }
 
-    // 只有目录内容或排序条件变化时才重新排序，避免每次重组重复计算。
-    val sortedEntries = remember(entries, sortOption, ascending) {
-        sortEntries(entries, sortOption, ascending)
+    // 只有目录内容、隐藏文件开关或排序条件变化时才重新过滤和排序。
+    val sortedEntries = remember(entries, showHiddenFiles, sortOption, ascending) {
+        val visibleEntries = if (showHiddenFiles) {
+            entries
+        } else {
+            entries.filterNot { it.name.startsWith(".") }
+        }
+        sortEntries(visibleEntries, sortOption, ascending)
     }
     val sortLabel = "${sortOption.label}${if (ascending) " ↑" else " ↓"}"
 
@@ -506,11 +526,13 @@ fun FileBrowserScreen(
                     }
                     IconButton(
                         onClick = {
-                            // 只持久化布局偏好，不触发额外动画或触感。
-                            isGrid = !isGrid
+                            // 切换布局并显示胶囊提示，不抖动也不触发触感。
+                            val nextIsGrid = !isGrid
+                            isGrid = nextIsGrid
                             preferences.edit()
-                                .putBoolean(PREF_IS_GRID, isGrid)
+                                .putBoolean(PREF_IS_GRID, nextIsGrid)
                                 .apply()
+                            actionHintText = if (nextIsGrid) "网格布局" else "列表布局"
                         },
                     ) {
                         Icon(
@@ -520,6 +542,34 @@ fun FileBrowserScreen(
                                 Icons.Rounded.GridView
                             },
                             contentDescription = if (isGrid) "切换为列表" else "切换为平铺",
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            // 控制以 . 开头的隐藏文件是否参与展示，并持久化选择。
+                            val nextShowHidden = !showHiddenFiles
+                            showHiddenFiles = nextShowHidden
+                            preferences.edit()
+                                .putBoolean(PREF_SHOW_HIDDEN, nextShowHidden)
+                                .apply()
+                            actionHintText = if (nextShowHidden) {
+                                "隐藏文件已显示"
+                            } else {
+                                "隐藏文件不显示"
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = if (showHiddenFiles) {
+                                Icons.Rounded.Visibility
+                            } else {
+                                Icons.Rounded.VisibilityOff
+                            },
+                            contentDescription = if (showHiddenFiles) {
+                                "隐藏隐藏文件"
+                            } else {
+                                "显示隐藏文件"
+                            },
                         )
                     }
                     Box {
@@ -599,20 +649,32 @@ fun FileBrowserScreen(
                     .padding(padding),
             )
 
-            sortedEntries.isEmpty() -> PullToRefreshBox(
-                isRefreshing = showPullRefreshIndicator,
-                onRefresh = { refreshDirectory(fromPull = true) },
+            sortedEntries.isEmpty() -> Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),
             ) {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    item {
-                        EmptyDirectoryContent(
-                            directory = currentDirectory,
-                            modifier = Modifier.fillParentMaxSize(),
-                        )
+                PullToRefreshBox(
+                    isRefreshing = showPullRefreshIndicator,
+                    onRefresh = { refreshDirectory(fromPull = true) },
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        item {
+                            EmptyDirectoryContent(
+                                directory = currentDirectory,
+                                modifier = Modifier.fillParentMaxSize(),
+                            )
+                        }
                     }
+                }
+                actionHintText?.let { text ->
+                    HintCapsule(
+                        text = text,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 16.dp),
+                    )
                 }
             }
 
@@ -777,55 +839,69 @@ fun FileBrowserScreen(
 
                 // 提示胶囊实时显示目标列数，边界抖动通过 translationX 实现。
                 gridZoomHintColumns?.let { count ->
-                    Surface(
+                    HintCapsule(
+                        text = "每列 $count 个",
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .padding(top = 16.dp)
                             .graphicsLayer {
                                 translationX = hintShake.value
                             },
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.inverseSurface,
-                    ) {
-                        Text(
-                            text = "每列 $count 个",
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.inverseOnSurface,
-                        )
-                    }
+                    )
+                }
+
+                // 布局或隐藏文件切换后的状态提示，不抖动。
+                actionHintText?.let { text ->
+                    HintCapsule(
+                        text = text,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 16.dp),
+                    )
                 }
                 }
             } else {
-                PullToRefreshBox(
-                    isRefreshing = showPullRefreshIndicator,
-                    onRefresh = { refreshDirectory(fromPull = true) },
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(padding),
                 ) {
-                    LazyColumn(
+                    PullToRefreshBox(
+                        isRefreshing = showPullRefreshIndicator,
+                        onRefresh = { refreshDirectory(fromPull = true) },
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        item {
-                            BrowserHeader(
-                                count = sortedEntries.size,
-                                sortLabel = sortLabel,
-                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                            )
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            item {
+                                BrowserHeader(
+                                    count = sortedEntries.size,
+                                    sortLabel = sortLabel,
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                                )
+                            }
+                            items(items = sortedEntries, key = { it.absolutePath }) { file ->
+                                FileRow(
+                                    file = file,
+                                    onOpenDirectory = {
+                                        if (file.isDirectory) {
+                                            openDirectory(file.absolutePath)
+                                        }
+                                    },
+                                    onOpenImage = { requestOpenImage(file) },
+                                    onOpenExternal = { requestOpenExternal(file) },
+                                )
+                            }
                         }
-                        items(items = sortedEntries, key = { it.absolutePath }) { file ->
-                            FileRow(
-                                file = file,
-                                onOpenDirectory = {
-                                    if (file.isDirectory) {
-                                        openDirectory(file.absolutePath)
-                                    }
-                                },
-                                onOpenImage = { requestOpenImage(file) },
-                                onOpenExternal = { requestOpenExternal(file) },
-                            )
-                        }
+                    }
+                    actionHintText?.let { text ->
+                        HintCapsule(
+                            text = text,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 16.dp),
+                        )
                     }
                 }
             }
@@ -856,6 +932,25 @@ fun FileBrowserScreen(
 }
 
 @Composable
+private fun HintCapsule(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.inverseSurface,
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.inverseOnSurface,
+        )
+    }
+}
+
+@Composable
 private fun BrowserHeader(
     count: Int,
     sortLabel: String,
@@ -869,16 +964,96 @@ private fun BrowserHeader(
     )
 }
 
+// 文件名过长时省略中间部分，但保留扩展名；测量实际宽度以适配单行或双行。
+@Composable
+private fun FileNameText(
+    name: String,
+    style: TextStyle,
+    maxLines: Int,
+    preserveExtension: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val textMeasurer = rememberTextMeasurer()
+    BoxWithConstraints(modifier = modifier) {
+        val maxWidthPx = constraints.maxWidth
+        val displayName = remember(
+            name,
+            maxWidthPx,
+            style,
+            maxLines,
+            preserveExtension,
+            textMeasurer,
+        ) {
+            middleEllipsis(
+                name = name,
+                style = style,
+                maxLines = maxLines,
+                maxWidthPx = maxWidthPx,
+                preserveExtension = preserveExtension,
+                textMeasurer = textMeasurer,
+            )
+        }
+        Text(
+            text = displayName,
+            style = style,
+            maxLines = maxLines,
+            overflow = TextOverflow.Clip,
+        )
+    }
+}
+
+private fun middleEllipsis(
+    name: String,
+    style: TextStyle,
+    maxLines: Int,
+    maxWidthPx: Int,
+    preserveExtension: Boolean,
+    textMeasurer: TextMeasurer,
+): String {
+    if (maxWidthPx <= 0 || maxWidthPx == Constraints.Infinity) return name
+
+    fun fits(candidate: String): Boolean = !textMeasurer.measure(
+        text = AnnotatedString(candidate),
+        style = style,
+        maxLines = maxLines,
+        constraints = Constraints(maxWidth = maxWidthPx),
+    ).hasVisualOverflow
+
+    if (fits(name)) return name
+
+    val extensionStart = name.lastIndexOf('.')
+    val hasExtension = preserveExtension && extensionStart in 1 until name.lastIndex
+    val base = if (hasExtension) name.substring(0, extensionStart) else name
+    val suffix = if (hasExtension) name.substring(extensionStart) else ""
+
+    var low = 0
+    var high = base.codePointCount(0, base.length)
+    var best = "…$suffix"
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        val prefixEnd = base.offsetByCodePoints(0, mid)
+        val candidate = base.substring(0, prefixEnd) + "…" + suffix
+        if (fits(candidate)) {
+            best = candidate
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    return best
+}
+
 // 缩略图优先使用 PDF/APK 自定义解码，其余图片和视频交给 Glide。
 @Composable
 private fun FileThumbnail(
     file: File,
     sizePx: Int,
-    iconSize: Dp,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val category = fileCategory(file)
+    // 隐藏文件只淡化占位图标；有缩略图时仍正常显示，不做淡化。
+    val isHidden = file.name.startsWith(".")
     val glideThumbnail = rememberGlideThumbnail(file, sizePx)
     var documentThumbnail by remember(
         file.absolutePath,
@@ -899,7 +1074,7 @@ private fun FileThumbnail(
     val thumbnail = documentThumbnail ?: glideThumbnail
 
     Box(
-        modifier = modifier.background(category.tint.copy(alpha = 0.14f)),
+        modifier = modifier,
         contentAlignment = Alignment.Center,
     ) {
         if (thumbnail != null) {
@@ -913,8 +1088,9 @@ private fun FileThumbnail(
             Icon(
                 imageVector = category.icon,
                 contentDescription = null,
-                tint = category.tint,
-                modifier = Modifier.size(iconSize),
+                tint = if (isHidden) category.tint.copy(alpha = 0.45f) else category.tint,
+                // 无预览图时图标铺满缩略图区域，保持与缩略图一致的大小。
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }
@@ -934,7 +1110,6 @@ private fun GridFileItem(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
             .clickable {
                 when {
                     file.isDirectory -> onOpenDirectory()
@@ -942,35 +1117,25 @@ private fun GridFileItem(
                     else -> onOpenExternal()
                 }
             },
-        shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surface,
     ) {
         Column {
             FileThumbnail(
                 file = file,
                 sizePx = 400,
-                iconSize = 48.dp,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1f),
             )
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                Text(
-                    text = file.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
+                FileNameText(
+                    name = file.name,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = FontWeight.Medium,
+                    ),
                     maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = if (file.isDirectory) {
-                        "文件夹"
-                    } else {
-                        formatFileSize(file.length())
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    preserveExtension = !file.isDirectory,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
@@ -1003,28 +1168,16 @@ private fun FileRow(
         FileThumbnail(
             file = file,
             sizePx = 160,
-            iconSize = 24.dp,
-            modifier = Modifier
-                .size(44.dp)
-                .clip(RoundedCornerShape(14.dp)),
+            modifier = Modifier.size(44.dp),
         )
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = file.name,
+            FileNameText(
+                name = file.name,
                 style = MaterialTheme.typography.bodyLarge,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = if (file.isDirectory) {
-                    "文件夹"
-                } else {
-                    "${formatFileSize(file.length())} · " +
-                        browserDateFormat.format(Date(file.lastModified()))
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                preserveExtension = !file.isDirectory,
+                modifier = Modifier.fillMaxWidth(),
             )
         }
         if (file.isDirectory) {
@@ -1217,14 +1370,4 @@ private fun fileCategory(file: File): FileCategory {
     }
 }
 
-private fun formatFileSize(bytes: Long): String {
-    if (bytes < 1024) return "$bytes B"
-    val units = arrayOf("KB", "MB", "GB", "TB")
-    var value = bytes.toDouble() / 1024.0
-    var unitIndex = 0
-    while (value >= 1024 && unitIndex < units.lastIndex) {
-        value /= 1024.0
-        unitIndex++
-    }
-    return String.format(Locale.getDefault(), "%.1f %s", value, units[unitIndex])
-}
+
