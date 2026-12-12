@@ -162,6 +162,7 @@ private enum class FileCategory(
     OTHER(Icons.AutoMirrored.Rounded.InsertDriveFile, Color(0xFF607D8B)),
 }
 
+// 本地文件浏览器：“内部存储”和“下载”共用，负责目录导航、排序、缩略图与打开分流。
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FileBrowserScreen(
@@ -193,6 +194,7 @@ fun FileBrowserScreen(
     }
     val externalFileOpener = remember { ExternalFileOpener(context) }
     var openWithRequest by remember { mutableStateOf<OpenWithRequest?>(null) }
+    // 布局偏好只读取一次，之后由 rememberSaveable 在配置变更时保留当前选择。
     var isGrid by rememberSaveable {
         mutableStateOf(preferences.getBoolean(PREF_IS_GRID, true))
     }
@@ -213,6 +215,7 @@ fun FileBrowserScreen(
     val hintShake = remember { Animatable(0f) }
     var hintShakeJob by remember { mutableStateOf<Job?>(null) }
 
+    // 触达列数边界时抖动提示胶囊，给出“不能再缩放”的反馈。
     fun shakeHint() {
         hintShakeJob?.cancel()
         hintShakeJob = scope.launch {
@@ -231,6 +234,7 @@ fun FileBrowserScreen(
         }
     }
 
+    // 捏合期间轻微淡化内容，让列数提示更醒目，松手后自动淡出。
     val gridOverlayAlpha by animateFloatAsState(
         targetValue = if (gridZoomHintColumns != null) 0.35f else 0f,
         animationSpec = tween(durationMillis = 120),
@@ -244,12 +248,14 @@ fun FileBrowserScreen(
         reloadToken++
     }
 
+    // 从系统设置授权返回时重新检查权限并刷新目录，避免停留在无权限页面。
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> wasPaused = true
                 Lifecycle.Event.ON_RESUME -> {
+                    // 只有确实离开过页面再回来才刷新，避免普通重组重复读取目录。
                     if (wasPaused) {
                         wasPaused = false
                         hasAccess = hasStorageAccess(context)
@@ -268,7 +274,9 @@ fun FileBrowserScreen(
         }
     }
 
+    // 路径、权限或刷新令牌变化时重新读取目录。
     LaunchedEffect(hasAccess, currentPath, reloadToken) {
+        // 无权限时不访问文件系统，直接展示授权引导页。
         if (!hasAccess) {
             entries = emptyList()
             errorMessage = null
@@ -279,6 +287,7 @@ fun FileBrowserScreen(
         loading = true
         hasLoaded = false
         errorMessage = null
+        // 目录读取放到 IO 线程；失败时保留错误信息供页面展示。
         runCatching { withContext(Dispatchers.IO) { loadDirectory(currentDirectory) } }
             .onSuccess { loaded ->
                 entries = loaded
@@ -292,6 +301,7 @@ fun FileBrowserScreen(
         loading = false
     }
 
+    // 只有目录内容或排序条件变化时才重新排序，避免每次重组重复计算。
     val sortedEntries = remember(entries, sortOption, ascending) {
         sortEntries(entries, sortOption, ascending)
     }
@@ -299,6 +309,7 @@ fun FileBrowserScreen(
 
     val canGoUp = currentPath != initialPath && currentDirectory.parentFile != null
 
+    // 切换目录前先清空旧列表，防止短暂显示上一个目录的内容。
     fun openDirectory(path: String) {
         entries = emptyList()
         errorMessage = null
@@ -307,6 +318,7 @@ fun FileBrowserScreen(
         currentPath = path
     }
 
+    // 到达入口根目录后返回上一页，否则先在目录树中向上。
     val navigateUp: () -> Unit = {
         if (canGoUp) {
             openDirectory(currentDirectory.parentFile?.absolutePath ?: initialPath)
@@ -315,6 +327,7 @@ fun FileBrowserScreen(
         }
     }
 
+    // 系统返回键与顶部返回按钮保持相同的“先上翻、再退出”行为。
     BackHandler {
         if (canGoUp) {
             openDirectory(currentDirectory.parentFile?.absolutePath ?: initialPath)
@@ -323,18 +336,22 @@ fun FileBrowserScreen(
         }
     }
 
+    // 先把整个图库和当前索引交给查看页，再预解码当前图片，减少进入后的黑屏时间。
     fun requestOpenImage(file: File) {
+        // 防止连续点击重复启动看图页。
         if (preparingImage) return
         preparingImage = true
 
         val images = sortedEntries
             .filter { ThumbnailSupport.isViewableImage(it) }
+            // 没有可查看图片时至少保证当前文件能打开。
             .ifEmpty { listOf(file) }
         val initialIndex = images
             .indexOfFirst { it.absolutePath == file.absolutePath }
             .coerceAtLeast(0)
         ImageGallerySession.set(images, initialIndex)
 
+        // 预解码当前图并放入单张缓存，查看页取走即清空。
         scope.launch {
             val future = Glide.with(context)
                 .asBitmap()
@@ -363,21 +380,25 @@ fun FileBrowserScreen(
         }
     }
 
+    // 其他格式交给外部应用：优先使用用户记住的默认应用，失效时回退到选择框。
     fun requestOpenExternal(file: File) {
         val mimeType = externalFileOpener.mimeTypeFor(file)
         val uri = externalFileOpener.uriFor(file)
+        // FileProvider 生成失败时无法把文件交给外部应用。
         if (uri == null) {
             Toast.makeText(context, "无法生成文件访问地址", Toast.LENGTH_SHORT).show()
             return
         }
 
         val rememberedComponent = externalFileOpener.rememberedComponent(mimeType)
+        // 记忆的应用仍有效且启动成功时直接打开，不再询问。
         if (rememberedComponent != null &&
             externalFileOpener.launch(uri, mimeType, rememberedComponent)
         ) {
             return
         }
 
+        // 查询可处理应用需要跨进程通信，放到 IO 线程避免卡顿。
         scope.launch {
             val apps = withContext(Dispatchers.IO) {
                 externalFileOpener.queryApps(uri, mimeType)
@@ -400,6 +421,7 @@ fun FileBrowserScreen(
             TopAppBar(
                 title = {
                     Column {
+                        // 入口根目录显示来源名称，子目录显示实际目录名。
                         Text(
                             text = if (currentPath == initialPath) rootTitle else currentDirectory.name,
                             style = MaterialTheme.typography.titleLarge,
@@ -426,6 +448,7 @@ fun FileBrowserScreen(
                 actions = {
                     IconButton(
                         onClick = {
+                            // 只持久化布局偏好，不触发额外动画或触感。
                             isGrid = !isGrid
                             preferences.edit()
                                 .putBoolean(PREF_IS_GRID, isGrid)
@@ -490,6 +513,7 @@ fun FileBrowserScreen(
             )
         },
     ) { padding ->
+        // 按权限、加载、错误、空目录的优先级决定页面内容。
         when {
             !hasAccess -> PermissionContent(
                 modifier = Modifier
@@ -524,12 +548,14 @@ fun FileBrowserScreen(
                     .padding(padding),
             )
 
+            // 网格和列表共享同一份排序结果，仅呈现方式不同。
             else -> if (isGrid) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(padding),
                 ) {
+                    // 双指捏合实时调整列数：内容跟手缩放，列数始终限制在 5–8。
                     LazyVerticalGrid(
                     columns = GridCells.Fixed(gridColumns),
                     modifier = Modifier
@@ -542,6 +568,7 @@ fun FileBrowserScreen(
                                 var pinchStartColumns = gridColumns
                                 var totalZoom = 1f
 
+                                // 每次新手势都从当前列数开始计算，并取消上一次未结束的回弹动画。
                                 gridScaleJob?.cancel()
                                 liveGridScale = 1f
                                 awaitFirstDown(requireUnconsumed = false)
@@ -551,6 +578,7 @@ fun FileBrowserScreen(
                                         val event = awaitPointerEvent()
                                         val pressedCount = event.changes.count { it.pressed }
 
+                                        // 第二根手指落下才进入捏合状态，单指仍然用于滚动。
                                         if (pressedCount >= 2) {
                                             if (!pinchActive) {
                                                 pinchActive = true
@@ -559,19 +587,23 @@ fun FileBrowserScreen(
                                         }
 
                                         if (pinchActive) {
+                                            // 累计缩放限制在合理范围，防止异常事件造成列数突跳。
                                             totalZoom = (totalZoom * event.calculateZoom())
                                                 .coerceIn(0.2f, 5f)
 
+                                            // 起始列数除以累计缩放得到目标列数，四舍五入后夹在 5–8。
                                             val rawColumns = pinchStartColumns / totalZoom
                                             val newColumns = rawColumns
                                                 .roundToInt()
                                                 .coerceIn(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS)
 
+                                            // 列数变化立即生效，不等松手。
                                             if (newColumns != gridColumns) {
                                                 gridColumns = newColumns
                                                 gridZoomHintColumns = newColumns
                                             }
 
+                                            // 用连续缩放抵消整数列跳变；到达边界后不再继续放大/缩小。
                                             liveGridScale = if (
                                                 rawColumns <= MIN_GRID_COLUMNS ||
                                                 rawColumns >= MAX_GRID_COLUMNS
@@ -581,10 +613,12 @@ fun FileBrowserScreen(
                                                 newColumns * totalZoom / pinchStartColumns
                                             }
 
+                                            // 只有超出边界才给反馈，正常换列保持安静。
                                             if (rawColumns < MIN_GRID_COLUMNS - 0.05f ||
                                                 rawColumns > MAX_GRID_COLUMNS + 0.05f
                                             ) {
                                                 val now = System.currentTimeMillis()
+                                                // 500ms 冷却，避免持续捏合时连续震动。
                                                 if (now - lastBoundaryFeedbackAt > 500L) {
                                                     lastBoundaryFeedbackAt = now
                                                     haptics.performHapticFeedback(
@@ -598,7 +632,9 @@ fun FileBrowserScreen(
                                         }
                                     } while (event.changes.any { it.pressed })
                                 } finally {
+                                    // 松手后才持久化最终列数，并把临时缩放回弹到 1x。
                                     if (pinchActive) {
+                                        // 只有列数真正变化时才写偏好。
                                         if (gridColumns != pinchStartColumns) {
                                             preferences.edit()
                                                 .putInt(PREF_GRID_COLUMNS, gridColumns)
@@ -656,6 +692,7 @@ fun FileBrowserScreen(
                     }
                 }
 
+                // 缩放期间叠加白色遮罩，只做视觉弱化，不拦截触摸。
                 if (gridOverlayAlpha > 0.001f) {
                     Box(
                         modifier = Modifier
@@ -664,6 +701,7 @@ fun FileBrowserScreen(
                     )
                 }
 
+                // 提示胶囊实时显示目标列数，边界抖动通过 translationX 实现。
                 gridZoomHintColumns?.let { count ->
                     Surface(
                         modifier = Modifier
@@ -751,6 +789,7 @@ private fun BrowserHeader(
     )
 }
 
+// 缩略图优先使用 PDF/APK 自定义解码，其余图片和视频交给 Glide。
 @Composable
 private fun FileThumbnail(
     file: File,
@@ -769,6 +808,7 @@ private fun FileThumbnail(
     ) {
         mutableStateOf<Bitmap?>(null)
     }
+    // PDF/APK 解码成本较高，放到协程中异步加载，避免阻塞列表滚动。
     LaunchedEffect(file.absolutePath, file.length(), file.lastModified(), sizePx) {
         documentThumbnail = if (DocumentThumbnailLoader.supports(file)) {
             DocumentThumbnailLoader.load(context, file, sizePx)
@@ -800,6 +840,7 @@ private fun FileThumbnail(
     }
 }
 
+// 网格项点击按类型分流：目录进入、图片内置查看、其他交给外部应用。
 @Composable
 private fun GridFileItem(
     file: File,
@@ -856,6 +897,7 @@ private fun GridFileItem(
     }
 }
 
+// 列表项与网格项保持相同的点击分流规则。
 @Composable
 private fun FileRow(
     file: File,
@@ -1003,6 +1045,7 @@ private fun EmptyDirectoryContent(
     }
 }
 
+// Android 11+ 用“所有文件访问”能力判断，旧系统用读存储权限。
 private fun hasStorageAccess(context: Context): Boolean =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         Environment.isExternalStorageManager()
@@ -1013,6 +1056,7 @@ private fun hasStorageAccess(context: Context): Boolean =
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+// 优先跳转本应用的全文件访问页；部分 ROM 不支持时退回全局列表。
 private fun openAllFilesAccessSettings(context: Context) {
     val appSettings = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
         data = Uri.parse("package:${context.packageName}")
@@ -1028,6 +1072,7 @@ private fun openAllFilesAccessSettings(context: Context) {
     }
 }
 
+// 先区分路径不存在、不是目录、无权限，方便页面显示具体错误。
 private fun loadDirectory(directory: File): List<File> {
     if (!directory.exists()) throw IllegalStateException("目录不存在")
     if (!directory.isDirectory) throw IllegalStateException("路径不是目录")
@@ -1036,6 +1081,7 @@ private fun loadDirectory(directory: File): List<File> {
         ?: throw IllegalStateException("无法列出目录内容")
 }
 
+// 文件夹始终排在文件前，组内再按选择的字段和方向排序。
 private fun sortEntries(
     entries: List<File>,
     option: FileSortOption,
@@ -1066,6 +1112,7 @@ private fun sortEntries(
     )
 }
 
+// 分类只影响图标与底色，不参与实际打开逻辑。
 private fun fileCategory(file: File): FileCategory {
     if (file.isDirectory) return FileCategory.FOLDER
     return when (file.extension.lowercase(Locale.getDefault())) {

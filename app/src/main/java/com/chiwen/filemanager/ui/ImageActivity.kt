@@ -11,6 +11,7 @@ import com.chiwen.filemanager.ui.theme.ChiwenTheme
 import com.chiwen.filemanager.util.ImageGallerySession
 import java.io.File
 
+// 独立的全屏看图 Activity：接收当前图片路径，并复用浏览器的图库会话。
 class ImageActivity : ComponentActivity() {
 
     private var closing = false
@@ -18,6 +19,7 @@ class ImageActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val path = intent.getStringExtra(EXTRA_PATH).orEmpty()
+        // 缺少路径时直接结束，避免展示空白页。
         if (path.isEmpty()) {
             finish()
             return
@@ -33,6 +35,7 @@ class ImageActivity : ComponentActivity() {
         }
 
         val (sessionImages, _) = ImageGallerySession.snapshot()
+        // 有匹配的图库会话时沿用其顺序；否则至少显示当前这一张。
         val images = if (sessionImages.any { it.absolutePath == path }) {
             sessionImages
         } else {
@@ -53,7 +56,9 @@ class ImageActivity : ComponentActivity() {
         }
     }
 
+    // 先恢复系统栏再延迟结束，避免系统栏滑过文件列表。
     private fun closeViewer() {
+        // 防止返回键和系统手势同时触发重复结束。
         if (closing) return
         closing = true
 

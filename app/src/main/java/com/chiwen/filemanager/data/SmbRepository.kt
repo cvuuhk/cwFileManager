@@ -30,10 +30,12 @@ private val Context.smbDataStore by preferencesDataStore(name = "smb_connection"
 
 class SmbRepository(private val context: Context) {
 
+    // 连接列表只从 DataStore 读取，读取时自动兼容旧版单连接数据。
     val connections: Flow<List<SmbConnection>> = context.smbDataStore.data.map { preferences ->
         readConnections(preferences)
     }
 
+    // 新增或更新连接：id 命中时原位替换，未命中才追加，避免编辑后条目顺序变化。
     suspend fun upsert(connection: SmbConnection) {
         context.smbDataStore.edit { preferences ->
             val current = readConnections(preferences).toMutableList()
@@ -48,6 +50,7 @@ class SmbRepository(private val context: Context) {
         }
     }
 
+    // 删除后整体重写列表，并顺手清理旧版单连接键。
     suspend fun delete(connectionId: String) {
         context.smbDataStore.edit { preferences ->
             val current = readConnections(preferences).filterNot { it.id == connectionId }
@@ -64,12 +67,14 @@ class SmbRepository(private val context: Context) {
         connection: SmbConnection,
         timeoutMillis: Int = 5_000,
     ): SmbTestResult = withContext(Dispatchers.IO) {
+        // 按用户选择决定协商顺序：AUTO 先走 SMB3，强制模式只尝试指定代际。
         val attempt = when (connection.version) {
             SmbVersion.AUTO -> {
                 val smb3 = attemptConnection(connection, SMB3_DIALECTS, timeoutMillis)
                 if (smb3 is SmbAttempt.Success) {
                     smb3
                 } else {
+                    // 认证失败或共享错误重试 SMB2 没有意义，只有协议协商失败才降级。
                     val failure = smb3 as SmbAttempt.Failure
                     if (failure.fallbackToSmb2) {
                         attemptConnection(connection, SMB2_DIALECTS, timeoutMillis)
@@ -93,6 +98,7 @@ class SmbRepository(private val context: Context) {
         }
     }
 
+    // 每次测试使用独立的 SMBClient，保证超时和协议选择互不影响。
     private fun attemptConnection(
         connection: SmbConnection,
         dialects: Array<SMB2Dialect>,
@@ -114,6 +120,7 @@ class SmbRepository(private val context: Context) {
             )
             val session = server.authenticate(authentication)
 
+            // 指定共享时只建立连接后立即关闭，用于验证访问权限，不触碰任何文件。
             val shareName = connection.share.trim()
             if (shareName.isNotEmpty()) {
                 session.connectShare(shareName).close()
@@ -124,6 +131,7 @@ class SmbRepository(private val context: Context) {
                 dialect = server.negotiatedProtocol.dialect,
             )
         } catch (error: SMBApiException) {
+            // 只有 NEGOTIATE 阶段失败才允许 AUTO 降级到 SMB2。
             SmbAttempt.Failure(
                 message = describeSmbError(error),
                 fallbackToSmb2 = error.failedCommand == SMB2MessageCommandCode.SMB2_NEGOTIATE,
@@ -148,11 +156,13 @@ class SmbRepository(private val context: Context) {
         }
     }
 
+    // 部分传输异常不带 NtStatus，只能从错误文本判断是否属于协议协商问题。
     private fun TransportException.isNegotiationFailure(): Boolean {
         val text = message?.lowercase().orEmpty()
         return text.contains("negotiat") || text.contains("dialect")
     }
 
+    // 把 SMB 状态码转换成用户能理解的中文提示。
     private fun describeSmbError(error: SMBApiException): String = when (error.status) {
         NtStatus.STATUS_LOGON_FAILURE -> "用户名或密码错误"
         NtStatus.STATUS_ACCESS_DENIED -> "认证成功，但访问被拒绝"
@@ -184,6 +194,7 @@ class SmbRepository(private val context: Context) {
         ) : SmbAttempt
     }
 
+    // 优先读新格式 JSON；没有时回退旧版单连接，供升级用户平滑迁移。
     private fun readConnections(preferences: Preferences): List<SmbConnection> {
         preferences[KEY_CONNECTIONS]?.let { stored ->
             return decodeConnections(stored)
@@ -211,6 +222,7 @@ class SmbRepository(private val context: Context) {
         (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
             val host = item.optString("host").trim()
+            // 跳过 host 为空或损坏的条目，避免一条坏数据导致整个列表不可用。
             if (host.isEmpty()) return@mapNotNull null
             SmbConnection(
                 displayName = item.optString("display_name").ifEmpty { host },
@@ -229,6 +241,7 @@ class SmbRepository(private val context: Context) {
         }
     }.getOrElse { emptyList() }
 
+    // 连接数量很少，直接整表序列化到单个 DataStore 键，读写逻辑更简单。
     private fun encodeConnections(connections: List<SmbConnection>): String {
         val array = JSONArray()
         connections.forEach { connection ->
@@ -249,6 +262,7 @@ class SmbRepository(private val context: Context) {
         return array.toString()
     }
 
+    // 新格式写入成功后清理旧键，避免下次启动再次回退到旧数据。
     private fun clearLegacyKeys(preferences: MutablePreferences) {
         preferences.remove(KEY_LEGACY_DISPLAY_NAME)
         preferences.remove(KEY_LEGACY_HOST)

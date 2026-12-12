@@ -25,6 +25,7 @@ class SmbViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = SmbRepository(application)
 
+    // 订阅 DataStore 中的连接列表，5 秒内无观察者时停止收集以节省资源。
     val savedConnections = repository.connections.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -36,12 +37,14 @@ class SmbViewModel(application: Application) : AndroidViewModel(application) {
 
     private var testJob: Job? = null
 
+    // 同一时间只允许一个测试任务，避免重复点击造成并发连接。
     fun testConnection(connection: SmbConnection) {
         if (testJob?.isActive == true) return
         testState = SmbTestUiState.Testing
         testJob = viewModelScope.launch {
             testState = when (val result = repository.testConnection(connection)) {
                 is SmbTestResult.Success -> SmbTestUiState.Success(
+                    // 填了共享名时额外提示共享可访问，与仅认证成功区分。
                     if (result.shareTested) {
                         "SMB 认证成功（${result.dialect}），共享可访问"
                     } else {
@@ -54,6 +57,7 @@ class SmbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // 写入成功后再回调关闭对话框，避免保存失败时界面提前消失。
     fun saveConnection(connection: SmbConnection, onSaved: () -> Unit = {}) {
         viewModelScope.launch {
             repository.upsert(connection)

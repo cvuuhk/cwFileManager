@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import com.chiwen.filemanager.util.OpenWithApp
 import java.io.File
 
+// 外部打开选择框：单选应用后执行“仅一次”，或写入该 MIME 类型的默认应用。
 @Composable
 fun OpenWithDialog(
     file: File,
@@ -43,6 +44,7 @@ fun OpenWithDialog(
     onOpenOnce: (OpenWithApp) -> Unit,
     onAlways: (OpenWithApp) -> Unit,
 ) {
+    // 默认选中第一项，用户可以直接确认，也可以先改选其他应用。
     var selectedApp by remember(apps) {
         mutableStateOf(apps.firstOrNull())
     }

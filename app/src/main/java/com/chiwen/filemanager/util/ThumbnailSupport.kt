@@ -13,6 +13,7 @@ object ThumbnailSupport {
         "mp4", "mkv", "avi", "mov", "webm", "flv", "m4v", "ts",
     )
 
+    // 图片和视频（含 SVG）尝试交给 Glide 生成缩略图；目录不处理。
     fun isGlideSupported(file: File): Boolean {
         if (file.isDirectory) return false
         val extension = extensionOf(file)
@@ -22,12 +23,14 @@ object ThumbnailSupport {
     fun isVideo(file: File): Boolean =
         !file.isDirectory && extensionOf(file) in videoExtensions
 
+    // PDF / APK 需要自定义解码，不能直接交给 Glide。
     fun isDocumentSupported(file: File): Boolean {
         if (file.isDirectory) return false
         val extension = extensionOf(file)
         return extension == "pdf" || extension == "apk"
     }
 
+    // 内置看图只处理常见位图格式；SVG 等特殊格式交给外部应用。
     fun isViewableImage(file: File): Boolean {
         if (file.isDirectory) return false
         return extensionOf(file) in viewableImageExtensions

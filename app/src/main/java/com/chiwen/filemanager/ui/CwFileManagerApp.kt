@@ -18,6 +18,7 @@ import java.io.File
 fun CwFileManagerApp() {
     val navController = rememberNavController()
 
+    // 全局关闭导航转场，返回文件列表或看图页时不会出现页面滑动。
     NavHost(
         navController = navController,
         startDestination = "home",
@@ -32,6 +33,7 @@ fun CwFileManagerApp() {
                 onOpenDownloads = { navController.navigate("browser/downloads") },
             )
         }
+        // “内部存储”和“下载”复用同一个浏览器，仅初始目录与标题不同。
         composable(
             route = "browser/{root}",
             arguments = listOf(
@@ -40,6 +42,7 @@ fun CwFileManagerApp() {
         ) { entry ->
             val context = LocalContext.current
             val root = entry.arguments?.getString("root").orEmpty()
+            // 下载入口直接落到公共下载目录，其余入口使用内部存储根目录。
             val initialDirectory = if (root == "downloads") {
                 downloadsDirectory()
             } else {
@@ -50,6 +53,7 @@ fun CwFileManagerApp() {
                 rootTitle = if (root == "downloads") "下载" else "内部存储",
                 onBack = { navController.popBackStack() },
                 onOpenImage = { file ->
+                    // 看图使用独立 Activity，并以 0 时长自定义动画避免默认转场。
                     val intent = Intent(context, ImageActivity::class.java)
                         .putExtra(ImageActivity.EXTRA_PATH, file.absolutePath)
                     context.startActivity(

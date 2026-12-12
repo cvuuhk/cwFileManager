@@ -12,6 +12,7 @@ enum class SmbVersion(val label: String) {
     SMB2("SMB2"),
 }
 
+// SMB 连接配置；id 区分多条连接，endpoint / target 只用于界面展示。
 data class SmbConnection(
     val displayName: String,
     val host: String,

@@ -71,6 +71,7 @@ import com.chiwen.filemanager.data.SmbConnection
 import com.chiwen.filemanager.data.SmbVersion
 import com.chiwen.filemanager.ui.theme.ChiwenTheme
 
+// 首页负责本地入口导航，以及 SMB 连接的增删改和连接测试。
 @Composable
 fun HomeScreen(
     modifier: Modifier = Modifier,
@@ -85,11 +86,13 @@ fun HomeScreen(
     var pendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingTestConnection by remember { mutableStateOf<SmbConnection?>(null) }
 
+    // 局域网权限结果回来后，继续刚才被挂起的 SMB 连接测试。
     val localNetworkPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         val connection = pendingTestConnection
         pendingTestConnection = null
+        // 对话框可能已被关闭，忽略迟到的权限回调，避免误发起测试。
         if (showSmbDialog) {
             if (granted && connection != null) {
                 viewModel.testConnection(connection)
@@ -115,6 +118,7 @@ fun HomeScreen(
             showSmbDialog = true
         },
         onDeleteSmbClick = { connection ->
+            // 第一次点击只标记待删除，第二次点击同一项才真正删除。
             if (pendingDeleteId == connection.id) {
                 viewModel.deleteConnection(connection.id)
                 pendingDeleteId = null
@@ -140,6 +144,7 @@ fun HomeScreen(
             },
             onResetTest = viewModel::resetTestState,
             onTest = { connection ->
+                // target 37 起访问局域网必须动态申请权限；低版本系统没有该限制。
                 val needsLocalNetworkPermission =
                     Build.VERSION.SDK_INT >= 37 &&
                         ContextCompat.checkSelfPermission(
@@ -147,6 +152,7 @@ fun HomeScreen(
                             Manifest.permission.ACCESS_LOCAL_NETWORK,
                         ) != PackageManager.PERMISSION_GRANTED
 
+                // 先挂起待测试连接，等权限结果回来后再继续。
                 if (needsLocalNetworkPermission) {
                     pendingTestConnection = connection
                     localNetworkPermissionLauncher.launch(
@@ -185,6 +191,7 @@ private fun HomeContent(
         modifier = modifier
             .fillMaxSize()
             .pointerInput(pendingDeleteId) {
+                // 待删除状态下点击空白处取消，避免误删连接。
                 if (pendingDeleteId != null) {
                     detectTapGestures(onTap = { onResetPendingDelete() })
                 }
@@ -260,6 +267,7 @@ private fun HomeContent(
     }
 }
 
+// 存储容量目前是静态占位，尚未接入实际空间统计。
 @Composable
 private fun StorageCard() {
     Card(

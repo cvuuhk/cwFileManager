@@ -81,15 +81,18 @@ fun SmbConnectionDialog(
     var validationError by remember { mutableStateOf<String?>(null) }
     var hostMissing by remember { mutableStateOf(false) }
 
+    // 校验主机与端口后构造连接对象，测试和保存都复用这份逻辑。
     fun buildConnection(): SmbConnection? {
         val trimmedHost = host.trim()
         val portNumber = port.trim().toIntOrNull()
         hostMissing = trimmedHost.isEmpty()
         validationError = when {
+            // 主机为空时只提示必填，不叠加端口错误。
             hostMissing -> null
             portNumber == null || portNumber !in 1..65535 -> "端口必须是 1–65535 之间的数字"
             else -> null
         }
+        // 校验不通过时不返回对象，避免保存半成品配置。
         if (hostMissing || validationError != null) return null
         return SmbConnection(
             displayName = displayName.trim().ifEmpty { trimmedHost },
@@ -230,6 +233,7 @@ fun SmbConnectionDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(4.dp))
+                // AUTO 自动协商，SMB3 / SMB2 强制指定；切换版本会清空上一次测试结果。
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SmbVersion.entries.forEach { option ->
                         FilterChip(
@@ -266,6 +270,7 @@ fun SmbConnectionDialog(
                 }
 
                 Spacer(Modifier.height(20.dp))
+                // 测试与保存共用表单校验，避免测试通过却保存了非法端口。
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -56,12 +56,14 @@ import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+// 图片查看页：横向分页浏览当前目录的图片，并提前预加载相邻页。
 @Composable
 fun ImageGalleryScreen(
     images: List<File>,
     initialIndex: Int,
     onBack: () -> Unit,
 ) {
+    // 没有图片时只保留返回能力，避免 Pager 在空列表上崩溃。
     if (images.isEmpty()) {
         BackHandler { onBack() }
         Box(
@@ -80,6 +82,7 @@ fun ImageGalleryScreen(
     )
     val context = LocalContext.current
 
+    // 预加载左右相邻图片，翻页时尽量直接命中 Glide 缓存。
     LaunchedEffect(pagerState.currentPage) {
         listOf(pagerState.currentPage - 1, pagerState.currentPage + 1)
             .filter { it in images.indices }
@@ -108,12 +111,14 @@ fun ImageGalleryScreen(
     }
 }
 
+// 单页图片负责加载、缩放与双击手势；状态按文件路径隔离，翻页后互不影响。
 @Composable
 private fun GalleryImagePage(
     file: File,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    // 浏览器可能已预解码当前图片，直接复用可避免进入时黑屏。
     val initialBitmap = remember(file.absolutePath) { ImagePreviewCache.take(file) }
     var bitmap by remember(file.absolutePath) { mutableStateOf(initialBitmap) }
     var errorMessage by remember(file.absolutePath) { mutableStateOf<String?>(null) }
@@ -126,10 +131,13 @@ private fun GalleryImagePage(
     val scope = rememberCoroutineScope()
     var zoomJob by remember { mutableStateOf<Job?>(null) }
 
+    // 双击在 1x 与 2.5x 之间切换，并以点击位置为中心计算偏移。
     fun toggleZoom(tap: Offset) {
         val startScale = scale
         val startOffset = offset
+        // 已放大时双击复位，未放大时放大到 2.5x。
         val targetScale = if (startScale > 1.01f) 1f else 2.5f
+        // 复位或视图尺寸未知时不需要平移。
         val targetOffset = if (targetScale <= 1f ||
             viewSize.width == 0 ||
             viewSize.height == 0
@@ -153,6 +161,7 @@ private fun GalleryImagePage(
         }
     }
 
+    // 已有预解码图时不再重复请求 Glide；否则按需加载并在退出时清理。
     DisposableEffect(file.absolutePath, retryToken) {
         if (bitmap != null) {
             onDispose { }
@@ -226,6 +235,7 @@ private fun GalleryImagePage(
                         var lastTapPosition = Offset.Zero
                         val doubleTapSlop = viewConfiguration.touchSlop * 2f
 
+                        // 同时处理双指缩放/平移和双击；明显拖动或双指操作后不再判定双击。
                         awaitEachGesture {
                             var transformActive = false
                             var moved = false
@@ -238,6 +248,7 @@ private fun GalleryImagePage(
                                 val pressedCount = event.changes.count { it.pressed }
 
                                 val change = event.changes.firstOrNull { it.id == down.id }
+                                // 位移超过 touchSlop 视为拖动，取消本次双击判定。
                                 if (change != null &&
                                     (change.position - downPosition).getDistance() >
                                     viewConfiguration.touchSlop
@@ -245,19 +256,23 @@ private fun GalleryImagePage(
                                     moved = true
                                 }
 
+                                // 第二根手指出现即进入双指变换模式。
                                 if (pressedCount >= 2) {
                                     transformActive = true
                                 }
 
+                                // 未放大且只是单指滑动时交给 Pager 翻页，避免抢占横向手势。
                                 val shouldHandle = transformActive || scale > 1f
                                 if (shouldHandle && pressedCount > 0) {
                                     val zoom = event.calculateZoom()
                                     val pan = event.calculatePan()
                                     val centroid = event.calculateCentroid(useCurrent = true)
 
+                                    // 以双指中心为锚点缩放，并叠加平移。
                                     if (centroid != Offset.Unspecified) {
                                         val oldScale = scale
                                         val newScale = (oldScale * zoom).coerceIn(1f, 6f)
+                                        // 缩回 1x 时归零偏移，防止图片停在画布外。
                                         if (newScale <= 1f) {
                                             scale = 1f
                                             offset = Offset.Zero
@@ -278,6 +293,7 @@ private fun GalleryImagePage(
                                 }
                             } while (event.changes.any { it.pressed })
 
+                            // 双指或拖动后清空点击记录，避免和下一次单击误组成双击。
                             if (transformActive || moved) {
                                 lastTapTime = 0L
                             } else {
@@ -286,6 +302,7 @@ private fun GalleryImagePage(
                                     now - lastTapTime <= viewConfiguration.doubleTapTimeoutMillis &&
                                         (downPosition - lastTapPosition).getDistance() <=
                                         doubleTapSlop
+                                // 两次点击的时间和位置都足够接近才触发双击。
                                 if (isDoubleTap) {
                                     lastTapTime = 0L
                                     toggleZoom(downPosition)

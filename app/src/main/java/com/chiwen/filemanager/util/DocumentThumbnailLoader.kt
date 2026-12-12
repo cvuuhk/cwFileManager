@@ -32,6 +32,7 @@ object DocumentThumbnailLoader {
 
     fun supports(file: File): Boolean = ThumbnailSupport.isDocumentSupported(file)
 
+    // 加载 PDF / APK 缩略图，命中内存缓存时直接返回，避免重复解码。
     suspend fun load(
         context: Context,
         file: File,
@@ -42,15 +43,18 @@ object DocumentThumbnailLoader {
         cache.get(key)?.let { return it }
 
         return withContext(Dispatchers.IO) {
+            // 最多同时解码两个文件，避免快速滚动时抢占内存和 CPU。
             semaphore.withPermit {
                 cache.get(key)?.let { return@withPermit it }
                 val bitmap = runCatching {
                     when (file.extension.lowercase()) {
+                        // 按扩展名选择解码方式，其他类型不处理。
                         "pdf" -> renderPdf(file, sizePx)
                         "apk" -> loadApkIcon(context, file, sizePx)
                         else -> null
                     }
                 }.getOrNull()
+                // 只缓存成功结果；失败不缓存，下次仍可重试。
                 if (bitmap != null) {
                     cache.put(key, bitmap)
                 }
@@ -59,6 +63,7 @@ object DocumentThumbnailLoader {
         }
     }
 
+    // 只渲染 PDF 第一页并等比缩放到目标尺寸；空白文档返回 null。
     private fun renderPdf(file: File, sizePx: Int): Bitmap? {
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
             PdfRenderer(descriptor).use { renderer ->
@@ -79,6 +84,7 @@ object DocumentThumbnailLoader {
         }
     }
 
+    // 从 APK 归档信息中读取图标，只解析不安装。
     private fun loadApkIcon(context: Context, file: File, sizePx: Int): Bitmap? {
         val packageManager = context.packageManager
         val packageInfo = packageManager.getPackageArchiveInfo(file.absolutePath, 0)

@@ -20,6 +20,7 @@ data class OpenWithApp(
     val icon: Bitmap?,
 )
 
+// 外部打开：负责 MIME 判定、FileProvider URI、候选应用查询和“始终”记忆校验。
 class ExternalFileOpener(private val context: Context) {
 
     private val packageManager = context.packageManager
@@ -29,6 +30,7 @@ class ExternalFileOpener(private val context: Context) {
         Context.MODE_PRIVATE,
     )
 
+    // 系统 MIME 库对部分扩展名识别不全，先查自定义映射，再回退到系统表。
     fun mimeTypeFor(file: File): String {
         val extension = file.extension.lowercase(Locale.getDefault())
         val custom = when (extension) {
@@ -49,6 +51,7 @@ class ExternalFileOpener(private val context: Context) {
             ?: "application/octet-stream"
     }
 
+    // FileProvider 只共享配置过的路径，生成失败时由调用方提示。
     fun uriFor(file: File): Uri? = runCatching {
         FileProvider.getUriForFile(
             context,
@@ -57,6 +60,7 @@ class ExternalFileOpener(private val context: Context) {
         )
     }.getOrNull()
 
+    // 显式 Component 用于“仅一次 / 默认应用”，为空时交给系统解析；ClipData 兼容部分应用的权限校验。
     fun buildIntent(uri: Uri, mimeType: String, component: ComponentName? = null): Intent =
         Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType)
@@ -67,6 +71,7 @@ class ExternalFileOpener(private val context: Context) {
             }
         }
 
+    // 查询能处理该 MIME 的应用；去重后按名称排序，便于用户查找。
     fun queryApps(uri: Uri, mimeType: String): List<OpenWithApp> {
         val intent = buildIntent(uri, mimeType)
         return packageManager
@@ -93,9 +98,11 @@ class ExternalFileOpener(private val context: Context) {
             .sortedBy { it.label.lowercase(Locale.getDefault()) }
     }
 
+    // 读取并校验记忆的应用；目标被卸载或禁用时清除记录并返回 null。
     fun rememberedComponent(mimeType: String): ComponentName? {
         val stored = preferences.getString(defaultKey(mimeType), null) ?: return null
         val component = ComponentName.unflattenFromString(stored)
+        // 存储内容损坏或格式变化，直接清除。
         if (component == null) {
             clearDefault(mimeType)
             return null
@@ -110,6 +117,7 @@ class ExternalFileOpener(private val context: Context) {
             activityInfo.enabled && activityInfo.exported && applicationInfo.enabled
         }.getOrDefault(false)
 
+        // 目标 Activity 或所属应用不可用时视为失效，避免下次启动失败。
         if (!valid) {
             clearDefault(mimeType)
             return null
@@ -117,6 +125,7 @@ class ExternalFileOpener(private val context: Context) {
         return component
     }
 
+    // “始终”按 MIME 类型记忆一个 Component，而不是修改系统默认应用。
     fun saveDefault(mimeType: String, component: ComponentName) {
         preferences.edit()
             .putString(defaultKey(mimeType), component.flattenToString())
@@ -129,6 +138,7 @@ class ExternalFileOpener(private val context: Context) {
             .apply()
     }
 
+    // 启动失败（应用被卸载、禁用等）时清除记忆，让调用方回退到选择框。
     fun launch(uri: Uri, mimeType: String, component: ComponentName?): Boolean {
         return try {
             context.startActivity(buildIntent(uri, mimeType, component))
