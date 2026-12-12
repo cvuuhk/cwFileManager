@@ -1,5 +1,7 @@
 package com.chiwen.filemanager.ui
 
+import android.app.ActivityOptions
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -98,12 +100,20 @@ fun SmbBrowserScreen(
 
         else -> {
             val current = connection ?: return
-            val source = remember(current) {
-                SmbBrowserSource(current, repository)
+            val source = remember(current, context) {
+                SmbBrowserSource(context, current, repository)
             }
             BrowserScreen(
                 source = source,
                 onBack = onBack,
+                onOpenImage = { file ->
+                    val intent = Intent(context, ImageActivity::class.java)
+                        .putExtra(ImageActivity.EXTRA_PATH, file.absolutePath)
+                    context.startActivity(
+                        intent,
+                        ActivityOptions.makeCustomAnimation(context, 0, 0).toBundle(),
+                    )
+                },
             )
         }
     }

@@ -7,12 +7,16 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMBApiException
+import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2Dialect
 import com.hierynomus.mssmb2.SMB2MessageCommandCode
+import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.protocol.transport.TransportException
+import com.hierynomus.smbj.ProgressListener
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
@@ -24,8 +28,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.UnknownHostException
+import java.util.EnumSet
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -224,6 +230,118 @@ class SmbRepository(private val context: Context) {
         is TransportException -> "无法连接 SMB 服务器：${error.message ?: "网络错误"}"
         is IOException -> error.message ?: "网络错误"
         else -> error.message ?: "无法读取远程目录"
+    }
+
+    /**
+     * 下载远程文件到本地目标路径。
+     * onProgress 会在 IO 线程回调，UI 层需要自行切回主线程。
+     */
+    suspend fun downloadFile(
+        connection: SmbConnection,
+        remotePath: String,
+        destination: File,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+        timeoutMillis: Int = 120_000,
+    ): SmbTransferResult = withContext(Dispatchers.IO) {
+        if (connection.share.isBlank()) {
+            return@withContext SmbTransferResult.Failure("该连接未设置共享名称，请先编辑连接")
+        }
+        if (remotePath.isBlank()) {
+            return@withContext SmbTransferResult.Failure("远程文件路径为空")
+        }
+
+        val primaryDialects = when (connection.version) {
+            SmbVersion.SMB2 -> SMB2_DIALECTS
+            else -> SMB3_DIALECTS
+        }
+
+        try {
+            downloadWithDialects(
+                connection = connection,
+                remotePath = remotePath,
+                destination = destination,
+                dialects = primaryDialects,
+                timeoutMillis = timeoutMillis,
+                onProgress = onProgress,
+            )
+            SmbTransferResult.Success
+        } catch (error: Exception) {
+            if (connection.version == SmbVersion.AUTO && error.isNegotiationFailureForAuto()) {
+                try {
+                    downloadWithDialects(
+                        connection = connection,
+                        remotePath = remotePath,
+                        destination = destination,
+                        dialects = SMB2_DIALECTS,
+                        timeoutMillis = timeoutMillis,
+                        onProgress = onProgress,
+                    )
+                    SmbTransferResult.Success
+                } catch (fallbackError: Exception) {
+                    SmbTransferResult.Failure(describeListError(fallbackError))
+                }
+            } else {
+                SmbTransferResult.Failure(describeListError(error))
+            }
+        }
+    }
+
+    private fun downloadWithDialects(
+        connection: SmbConnection,
+        remotePath: String,
+        destination: File,
+        dialects: Array<SMB2Dialect>,
+        timeoutMillis: Int,
+        onProgress: (Long, Long) -> Unit,
+    ) {
+        val config = SmbConfig.builder()
+            .withTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+            .withSoTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+            .withDialects(*dialects)
+            .build()
+        val client = SMBClient(config)
+        var share: DiskShare? = null
+
+        try {
+            val server = client.connect(connection.host, connection.port)
+            val session = server.authenticate(
+                AuthenticationContext(
+                    connection.username,
+                    connection.password.toCharArray(),
+                    null,
+                ),
+            )
+            val openedShare = session.connectShare(
+                connection.share.trim().trim('\\', '/'),
+            )
+            if (openedShare !is DiskShare) {
+                runCatching { openedShare.close() }
+                throw IllegalStateException("该共享不是磁盘目录")
+            }
+            share = openedShare
+
+            destination.parentFile?.mkdirs()
+            openedShare.openFile(
+                remotePath.trim('\\', '/'),
+                EnumSet.of(AccessMask.GENERIC_READ),
+                null,
+                null,
+                SMB2CreateDisposition.FILE_OPEN,
+                null,
+            ).use { remoteFile ->
+                destination.outputStream().buffered().use { output ->
+                    remoteFile.read(
+                        output,
+                        ProgressListener { bytesDone, totalBytes ->
+                            onProgress(bytesDone, totalBytes)
+                        },
+                    )
+                }
+            }
+        } finally {
+            runCatching { share?.close() }
+            runCatching { client.close() }
+        }
     }
 
     // 每次测试使用独立的 SMBClient，保证超时和协议选择互不影响。
@@ -444,4 +562,10 @@ sealed interface SmbListResult {
     data class Success(val entries: List<SmbRemoteEntry>) : SmbListResult
 
     data class Failure(val message: String) : SmbListResult
+}
+
+sealed interface SmbTransferResult {
+    data object Success : SmbTransferResult
+
+    data class Failure(val message: String) : SmbTransferResult
 }

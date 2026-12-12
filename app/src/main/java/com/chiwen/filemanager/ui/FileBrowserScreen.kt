@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -67,10 +68,12 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -139,6 +142,12 @@ private data class OpenWithRequest(
     val uri: Uri,
     val mimeType: String,
     val apps: List<OpenWithApp>,
+)
+
+private data class RemoteTransferState(
+    val title: String,
+    val fileName: String,
+    val progress: Float?,
 )
 
 private enum class FileSortOption(val label: String) {
@@ -216,6 +225,8 @@ fun BrowserScreen(
     }
     val externalFileOpener = remember { ExternalFileOpener(context) }
     var openWithRequest by remember { mutableStateOf<OpenWithRequest?>(null) }
+    var remoteActionEntry by remember { mutableStateOf<BrowserEntry?>(null) }
+    var remoteTransfer by remember { mutableStateOf<RemoteTransferState?>(null) }
     // 布局偏好只读取一次，之后由 rememberSaveable 在配置变更时保留当前选择。
     var isGrid by rememberSaveable {
         mutableStateOf(preferences.getBoolean(PREF_IS_GRID, true))
@@ -498,6 +509,91 @@ fun BrowserScreen(
                     apps = apps,
                 )
             }
+        }
+    }
+
+    fun updateRemoteProgress(bytesDone: Long, totalBytes: Long) {
+        if (totalBytes <= 0L) return
+        val progress = (bytesDone.toFloat() / totalBytes).coerceIn(0f, 1f)
+        scope.launch {
+            remoteTransfer = remoteTransfer?.copy(progress = progress)
+        }
+    }
+
+    fun openRemoteEntry(entry: BrowserEntry) {
+        scope.launch {
+            remoteTransfer = RemoteTransferState(
+                title = "正在打开…",
+                fileName = entry.name,
+                progress = null,
+            )
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    source.openFile(entry, currentPath, ::updateRemoteProgress)
+                }
+                remoteTransfer = null
+                if (file == null) {
+                    Toast.makeText(context, "无法打开远程文件", Toast.LENGTH_SHORT).show()
+                } else if (ThumbnailSupport.isViewableImage(file)) {
+                    requestOpenImage(file)
+                } else {
+                    requestOpenExternal(file)
+                }
+            } catch (error: Exception) {
+                remoteTransfer = null
+                Toast.makeText(
+                    context,
+                    error.message ?: "打开远程文件失败",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    fun downloadRemoteEntry(entry: BrowserEntry) {
+        scope.launch {
+            remoteTransfer = RemoteTransferState(
+                title = "正在下载…",
+                fileName = entry.name,
+                progress = null,
+            )
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    source.downloadFile(entry, currentPath, ::updateRemoteProgress)
+                }
+                remoteTransfer = null
+                if (file == null) {
+                    Toast.makeText(context, "无法下载远程文件", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(
+                        context,
+                        "已下载到 ${file.absolutePath}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } catch (error: Exception) {
+                remoteTransfer = null
+                Toast.makeText(
+                    context,
+                    error.message ?: "下载失败",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    fun openEntry(entry: BrowserEntry) {
+        val localFile = entry.file
+        when {
+            entry.isDirectory -> openDirectory(source.joinPath(currentPath, entry))
+            localFile == null -> {
+                if (source.supportsRemoteActions) {
+                    remoteActionEntry = entry
+                }
+            }
+
+            ThumbnailSupport.isViewableImage(localFile) -> requestOpenImage(localFile)
+            else -> requestOpenExternal(localFile)
         }
     }
 
@@ -840,13 +936,9 @@ fun BrowserScreen(
                             ) { entry ->
                                 GridFileItem(
                                     entry = entry,
-                                    onOpenDirectory = {
-                                        if (entry.isDirectory) {
-                                            openDirectory(source.joinPath(currentPath, entry))
-                                        }
-                                    },
-                                    onOpenImage = { entry.file?.let(::requestOpenImage) },
-                                    onOpenExternal = { entry.file?.let(::requestOpenExternal) },
+                                    source = source,
+                                    parentPath = currentPath,
+                                    onOpen = { openEntry(entry) },
                                 )
                             }
                         }
@@ -908,13 +1000,9 @@ fun BrowserScreen(
                             items(items = sortedEntries, key = { it.name }) { entry ->
                                 FileRow(
                                     entry = entry,
-                                    onOpenDirectory = {
-                                        if (entry.isDirectory) {
-                                            openDirectory(source.joinPath(currentPath, entry))
-                                        }
-                                    },
-                                    onOpenImage = { entry.file?.let(::requestOpenImage) },
-                                    onOpenExternal = { entry.file?.let(::requestOpenExternal) },
+                                    source = source,
+                                    parentPath = currentPath,
+                                    onOpen = { openEntry(entry) },
                                 )
                             }
                         }
@@ -930,6 +1018,78 @@ fun BrowserScreen(
                 }
             }
         }
+    }
+
+    remoteActionEntry?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { remoteActionEntry = null },
+            title = {
+                Text(
+                    text = entry.name,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            text = { Text("选择打开或下载该远程文件") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        remoteActionEntry = null
+                        openRemoteEntry(entry)
+                    },
+                ) {
+                    Text("打开")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            remoteActionEntry = null
+                            downloadRemoteEntry(entry)
+                        },
+                    ) {
+                        Text("下载")
+                    }
+                    TextButton(onClick = { remoteActionEntry = null }) {
+                        Text("取消")
+                    }
+                }
+            },
+        )
+    }
+
+    remoteTransfer?.let { transfer ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(transfer.title) },
+            text = {
+                Column {
+                    Text(
+                        text = transfer.fileName,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    val progress = transfer.progress
+                    if (progress != null) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "${(progress * 100).toInt()}%",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {},
+        )
     }
 
     openWithRequest?.let { request ->
@@ -1071,6 +1231,8 @@ private fun middleEllipsis(
 @Composable
 private fun FileThumbnail(
     entry: BrowserEntry,
+    source: BrowserSource,
+    parentPath: String,
     sizePx: Int,
     modifier: Modifier = Modifier,
 ) {
@@ -1078,7 +1240,31 @@ private fun FileThumbnail(
     val category = fileCategory(entry.name, entry.isDirectory)
     // 隐藏文件只淡化占位图标；有缩略图时仍正常显示，不做淡化。
     val isHidden = entry.name.startsWith(".")
-    val file = entry.file
+    var remotePreviewFile by remember(
+        entry.name,
+        entry.sizeBytes,
+        entry.lastModifiedMillis,
+        parentPath,
+    ) {
+        mutableStateOf<File?>(null)
+    }
+    // SMB 图片 / PDF / APK 先下载到预览缓存，再复用本地缩略图管线。
+    LaunchedEffect(
+        entry.name,
+        entry.sizeBytes,
+        entry.lastModifiedMillis,
+        parentPath,
+        source,
+    ) {
+        remotePreviewFile = if (entry.file == null && source.supportsRemoteActions) {
+            withContext(Dispatchers.IO) {
+                source.previewFile(entry, parentPath)
+            }
+        } else {
+            null
+        }
+    }
+    val file = entry.file ?: remotePreviewFile
     val glideThumbnail = if (file != null) rememberGlideThumbnail(file, sizePx) else null
     var documentThumbnail by remember(
         file?.absolutePath,
@@ -1125,29 +1311,22 @@ private fun FileThumbnail(
 @Composable
 private fun GridFileItem(
     entry: BrowserEntry,
-    onOpenDirectory: () -> Unit,
-    onOpenImage: () -> Unit,
-    onOpenExternal: () -> Unit,
+    source: BrowserSource,
+    parentPath: String,
+    onOpen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val isViewableImage = entry.file?.let(ThumbnailSupport::isViewableImage) == true
-    val hasLocalFile = entry.file != null
-
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(enabled = entry.isDirectory || hasLocalFile) {
-                when {
-                    entry.isDirectory -> onOpenDirectory()
-                    isViewableImage -> onOpenImage()
-                    hasLocalFile -> onOpenExternal()
-                }
-            },
+            .clickable(onClick = onOpen),
         color = MaterialTheme.colorScheme.surface,
     ) {
         Column {
             FileThumbnail(
                 entry = entry,
+                source = source,
+                parentPath = parentPath,
                 sizePx = 400,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1172,28 +1351,21 @@ private fun GridFileItem(
 @Composable
 private fun FileRow(
     entry: BrowserEntry,
-    onOpenDirectory: () -> Unit,
-    onOpenImage: () -> Unit,
-    onOpenExternal: () -> Unit,
+    source: BrowserSource,
+    parentPath: String,
+    onOpen: () -> Unit,
 ) {
-    val isViewableImage = entry.file?.let(ThumbnailSupport::isViewableImage) == true
-    val hasLocalFile = entry.file != null
-
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = entry.isDirectory || hasLocalFile) {
-                when {
-                    entry.isDirectory -> onOpenDirectory()
-                    isViewableImage -> onOpenImage()
-                    hasLocalFile -> onOpenExternal()
-                }
-            }
+            .clickable(onClick = onOpen)
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FileThumbnail(
             entry = entry,
+            source = source,
+            parentPath = parentPath,
             sizePx = 160,
             modifier = Modifier.size(44.dp),
         )
