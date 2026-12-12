@@ -9,6 +9,7 @@ object ImageGallerySession {
 
     private var images: List<File> = emptyList()
     private var initialIndex: Int = 0
+    private var skipNextBrowserReload = false
 
     @Synchronized
     fun set(newImages: List<File>, index: Int) {
@@ -18,4 +19,20 @@ object ImageGallerySession {
 
     @Synchronized
     fun snapshot(): Pair<List<File>, Int> = images to initialIndex
+
+    /**
+     * 从看图页返回时保留文件列表，不再重新遍历目录。
+     * 只跳过下一次文件浏览页的 ON_RESUME 刷新。
+     */
+    @Synchronized
+    fun skipNextBrowserReload() {
+        skipNextBrowserReload = true
+    }
+
+    @Synchronized
+    fun consumeBrowserReloadSkip(): Boolean {
+        val skip = skipNextBrowserReload
+        skipNextBrowserReload = false
+        return skip
+    }
 }

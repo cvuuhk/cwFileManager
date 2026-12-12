@@ -57,6 +57,8 @@ class ImageActivity : ComponentActivity() {
         // 防止返回键和系统手势同时触发重复结束。
         if (closing) return
         closing = true
+        // 返回文件管理页时复用已有列表，避免重新遍历目录。
+        ImageGallerySession.skipNextBrowserReload()
         finish()
     }
 

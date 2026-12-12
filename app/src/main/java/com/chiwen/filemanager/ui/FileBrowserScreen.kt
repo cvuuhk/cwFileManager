@@ -8,7 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.Image
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
@@ -318,15 +318,20 @@ fun BrowserScreen(
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> wasPaused = true
                 Lifecycle.Event.ON_RESUME -> {
-                    // 只有确实离开过页面再回来才刷新，避免普通重组重复读取目录。
+                    // 只有确实离开过页面再回来才处理，避免普通重组重复读取目录。
                     if (wasPaused) {
                         wasPaused = false
-                        hasAccess = source.hasAccess(context)
-                        hasLoaded = false
-                        loading = true
-                        isRefreshing = false
-                        showPullRefreshIndicator = false
-                        reloadToken++
+                        val access = source.hasAccess(context)
+                        val skipReload = ImageGallerySession.consumeBrowserReloadSkip()
+                        hasAccess = access
+                        // 从看图页返回时保留已有列表；权限变化时仍需重新加载。
+                        if (!skipReload || !access) {
+                            hasLoaded = false
+                            loading = true
+                            isRefreshing = false
+                            showPullRefreshIndicator = false
+                            reloadToken++
+                        }
                     }
                 }
 
@@ -587,8 +592,9 @@ fun BrowserScreen(
         when {
             entry.isDirectory -> openDirectory(source.joinPath(currentPath, entry))
             localFile == null -> {
+                // 远程文件默认点击直接打开，长按才显示下载操作。
                 if (source.supportsRemoteActions) {
-                    remoteActionEntry = entry
+                    openRemoteEntry(entry)
                 }
             }
 
@@ -939,6 +945,13 @@ fun BrowserScreen(
                                     source = source,
                                     parentPath = currentPath,
                                     onOpen = { openEntry(entry) },
+                                    onLongClick = if (
+                                        entry.file == null && source.supportsRemoteActions
+                                    ) {
+                                        { remoteActionEntry = entry }
+                                    } else {
+                                        null
+                                    },
                                 )
                             }
                         }
@@ -1003,6 +1016,13 @@ fun BrowserScreen(
                                     source = source,
                                     parentPath = currentPath,
                                     onOpen = { openEntry(entry) },
+                                    onLongClick = if (
+                                        entry.file == null && source.supportsRemoteActions
+                                    ) {
+                                        { remoteActionEntry = entry }
+                                    } else {
+                                        null
+                                    },
                                 )
                             }
                         }
@@ -1314,12 +1334,18 @@ private fun GridFileItem(
     source: BrowserSource,
     parentPath: String,
     onOpen: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onOpen),
+            .combinedClickable(
+                hapticFeedbackEnabled = false,
+                onLongClickLabel = if (onLongClick != null) "下载" else null,
+                onLongClick = onLongClick,
+                onClick = onOpen,
+            ),
         color = MaterialTheme.colorScheme.surface,
     ) {
         Column {
@@ -1354,11 +1380,17 @@ private fun FileRow(
     source: BrowserSource,
     parentPath: String,
     onOpen: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onOpen)
+            .combinedClickable(
+                hapticFeedbackEnabled = false,
+                onLongClickLabel = if (onLongClick != null) "下载" else null,
+                onLongClick = onLongClick,
+                onClick = onOpen,
+            )
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

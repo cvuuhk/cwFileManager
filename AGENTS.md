@@ -106,7 +106,7 @@ app/src/main/java/com/chiwen/filemanager/
 └── util/
     ├── ThumbnailSupport.kt             # 扩展名 → 缩略图 / 可查看图片 / 视频判定
     ├── DocumentThumbnailLoader.kt      # PDF 首页与 APK 图标缩略图（LruCache + 并发限制）
-    ├── ImageGallerySession.kt          # 浏览器 → 看图页的图片列表与索引传递
+    ├── ImageGallerySession.kt          # 浏览器 → 看图页的图片列表、索引与返回时跳过刷新标记
     ├── ImagePreviewCache.kt            # 单张预解码 Bitmap 交接，避免进入后黑屏
     └── ExternalFileOpener.kt           # MIME 判定、FileProvider URI、应用查询与默认应用记忆
 ```
@@ -151,7 +151,7 @@ Compose Screen
 - 存储：DataStore Preferences，文件 `smb_connection`，键 `connections`，值为 JSON 数组；同时兼容旧版单连接键，读取后会在下次写入时清理旧键。
 - 认证：使用 SMBJ 真实 `connect + authenticate`；填写共享名时额外 `connectShare` 后立即关闭，只验证访问权限，**不读写任何文件**。
 - 目录浏览：点击首页连接卡片进入 `SmbBrowserScreen`，加载连接后通过 `SmbBrowserSource` 复用 `BrowserScreen`；`listDirectory` 通过临时 `DiskShare` 读取共享目录，布局、排序、隐藏文件、刷新和网格捏合与本地浏览一致；每次目录切换重新建立连接，后续可改为复用会话。
-- 远程文件：图片 / PDF / APK 首次缩略图会完整下载到 `cache/smb_previews`（上限 256MB，最多 2 个并发），再复用本地 Glide / 文档缩略图管线；打开时复用预览缓存或下载到 `cache/smb_open`，下载保存到公共下载目录（无权限时回退应用外部目录）。
+- 远程文件：图片 / PDF / APK 首次缩略图会完整下载到 `cache/smb_previews`（上限 256MB，最多 10 个并发），再复用本地 Glide / 文档缩略图管线；点击远程文件默认直接打开，长按显示打开 / 下载操作框；打开时复用预览缓存或下载到 `cache/smb_open`，下载保存到公共下载目录（无权限时回退应用外部目录）。
 - 超时：认证测试 5 秒，目录列表 10 秒，文件传输 120 秒；均使用独立 `SMBClient`，`finally` 中关闭。
 - 版本策略：
   - `AUTO`：先尝试 SMB 3.1.1 / 3.0.2 / 3.0；只有协商阶段失败才回退 SMB 2.1 / 2.0.2。
@@ -172,7 +172,7 @@ Compose Screen
 | `READ_EXTERNAL_STORAGE` | Android 10 及以下读取 | 旧系统动态申请，`maxSdkVersion=32` |
 | `WRITE_EXTERNAL_STORAGE` | 旧系统写入预留 | `maxSdkVersion=28` |
 
-本地浏览在 `ON_RESUME` 后会重新检查权限并刷新目录，保证从系统设置授权返回后立即可用。
+本地浏览在 `ON_RESUME` 后会重新检查权限；从系统设置等返回时刷新目录，从看图页返回时通过 `ImageGallerySession` 跳过本次刷新，复用已有列表和滚动位置。
 
 ### 6.3 缩略图
 

@@ -164,7 +164,7 @@ class SmbBrowserSource(
 
     private val previewCacheDir = File(context.cacheDir, "smb_previews").apply { mkdirs() }
     private val openCacheDir = File(context.cacheDir, "smb_open").apply { mkdirs() }
-    private val previewSemaphore = Semaphore(2)
+    private val previewSemaphore = Semaphore(10)
 
     override suspend fun list(path: String): List<BrowserEntry> {
         return when (val result = repository.listDirectory(connection, path)) {
