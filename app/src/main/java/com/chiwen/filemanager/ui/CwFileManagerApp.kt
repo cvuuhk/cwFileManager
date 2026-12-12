@@ -31,6 +31,21 @@ fun CwFileManagerApp() {
             HomeScreen(
                 onOpenStorage = { navController.navigate("browser/storage") },
                 onOpenDownloads = { navController.navigate("browser/downloads") },
+                onOpenSmb = { connection ->
+                    navController.navigate("smb/${connection.id}")
+                },
+            )
+        }
+        // SMB 远程浏览页只传连接 id，凭据由页面从 DataStore 重新读取。
+        composable(
+            route = "smb/{connectionId}",
+            arguments = listOf(
+                navArgument("connectionId") { type = NavType.StringType },
+            ),
+        ) { entry ->
+            SmbBrowserScreen(
+                connectionId = entry.arguments?.getString("connectionId").orEmpty(),
+                onBack = { navController.popBackStack() },
             )
         }
         // “内部存储”和“下载”复用同一个浏览器，仅初始目录与标题不同。

@@ -85,6 +85,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     onOpenStorage: () -> Unit = {},
     onOpenDownloads: () -> Unit = {},
+    onOpenSmb: (SmbConnection) -> Unit = {},
 ) {
     val viewModel: SmbViewModel = viewModel()
     val context = LocalContext.current
@@ -135,6 +136,14 @@ fun HomeScreen(
             }
         },
         onResetPendingDelete = { pendingDeleteId = null },
+        onOpenSmbClick = { connection ->
+            // 待删除状态下点击只取消删除，不进入远程目录。
+            if (connection.id == pendingDeleteId) {
+                pendingDeleteId = null
+            } else if (pendingDeleteId == null) {
+                onOpenSmb(connection)
+            }
+        },
         onOpenStorage = onOpenStorage,
         onOpenDownloads = onOpenDownloads,
         modifier = modifier,
@@ -191,6 +200,7 @@ private fun HomeContent(
     onEditSmbClick: (SmbConnection) -> Unit,
     onDeleteSmbClick: (SmbConnection) -> Unit,
     onResetPendingDelete: () -> Unit,
+    onOpenSmbClick: (SmbConnection) -> Unit,
     onOpenStorage: () -> Unit,
     onOpenDownloads: () -> Unit,
     modifier: Modifier = Modifier,
@@ -266,6 +276,7 @@ private fun HomeContent(
                     SmbConnectionCard(
                         connection = connection,
                         isPendingDelete = connection.id == pendingDeleteId,
+                        onOpen = { onOpenSmbClick(connection) },
                         onEdit = { onEditSmbClick(connection) },
                         onDelete = { onDeleteSmbClick(connection) },
                     )
@@ -434,6 +445,7 @@ private fun EmptySmbCard() {
 private fun SmbConnectionCard(
     connection: SmbConnection,
     isPendingDelete: Boolean,
+    onOpen: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -459,7 +471,9 @@ private fun SmbConnectionCard(
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
             containerColor = containerColor,
@@ -656,6 +670,7 @@ private fun HomeScreenPreview() {
             onEditSmbClick = {},
             onDeleteSmbClick = {},
             onResetPendingDelete = {},
+            onOpenSmbClick = {},
             onOpenStorage = {},
             onOpenDownloads = {},
         )
@@ -687,6 +702,7 @@ private fun HomeScreenSavedPreview() {
             onEditSmbClick = {},
             onDeleteSmbClick = {},
             onResetPendingDelete = {},
+            onOpenSmbClick = {},
             onOpenStorage = {},
             onOpenDownloads = {},
         )

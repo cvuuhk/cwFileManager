@@ -15,7 +15,7 @@
 | 当前版本 | `0.1.0`（versionCode 1） |
 | 当前阶段 | 早期可用原型 |
 
-产品定位是面向 NAS / 局域网场景的 Android 文件管理器，长期核心目标是高吞吐 SMB 传输。当前版本已经完成本地文件浏览、SMB 连接管理与真实认证、缩略图、图片查看、网格 / 列表布局以及外部程序打开；**SMB 文件浏览与传输尚未实现**。
+产品定位是面向 NAS / 局域网场景的 Android 文件管理器，长期核心目标是高吞吐 SMB 传输。当前版本已经完成本地文件浏览、SMB 连接管理与真实认证、SMB 共享目录浏览、缩略图、图片查看、网格 / 列表布局以及外部程序打开；**SMB 文件打开与传输尚未实现**。
 
 `README.md` 中的功能列表是产品规划，不代表当前进度。规划里的 Hilt、Room、DataStore 全量迁移等也尚未落地。
 
@@ -89,13 +89,15 @@ app/src/main/java/com/chiwen/filemanager/
 ├── MainActivity.kt                     # 入口 Activity，edge-to-edge + 主题
 ├── data/
 │   ├── SmbConnection.kt                # 连接数据模型、版本枚举
-│   └── SmbRepository.kt                # DataStore 读写、SMBJ 认证测试、旧数据迁移
+│   └── SmbRepository.kt                # DataStore 读写、SMBJ 认证测试、目录列表、旧数据迁移
 ├── ui/
 │   ├── CwFileManagerApp.kt             # NavHost、路由、无转场导航、启动看图 Activity
 │   ├── HomeScreen.kt                   # 首页：存储卡片、本地入口、SMB 列表与增删改
 │   ├── SmbViewModel.kt                 # SMB 列表 Flow 与连接测试状态
 │   ├── SmbConnectionDialog.kt          # SMB 表单、校验、版本选择、测试 / 保存
-│   ├── FileBrowserScreen.kt            # 本地浏览、排序、列表 / 网格、捏合列数、缩略图、外部打开
+│   ├── SmbBrowserScreen.kt             # 加载 SMB 连接并复用 BrowserScreen
+│   ├── BrowserSource.kt                # 本地 / SMB 统一条目与数据源、权限适配
+│   ├── FileBrowserScreen.kt            # BrowserScreen 通用浏览 UI；本地 / SMB 共用布局、排序、隐藏、刷新、捏合列数
 │   ├── GlideThumbnail.kt               # 图片 / 视频 Glide 缩略图 Composable
 │   ├── OpenWithDialog.kt               # “仅一次 / 始终”应用选择框
 │   ├── ImageActivity.kt                # 全屏看图 Activity，系统栏恢复与无转场退出
@@ -148,7 +150,8 @@ Compose Screen
 - 数据模型：`SmbConnection(displayName, host, port, username, password, share, version, id)`，默认端口 445。
 - 存储：DataStore Preferences，文件 `smb_connection`，键 `connections`，值为 JSON 数组；同时兼容旧版单连接键，读取后会在下次写入时清理旧键。
 - 认证：使用 SMBJ 真实 `connect + authenticate`；填写共享名时额外 `connectShare` 后立即关闭，只验证访问权限，**不读写任何文件**。
-- 超时：连接与 SO timeout 均为 5 秒；测试使用独立 `SMBClient`，`finally` 中关闭。
+- 目录浏览：点击首页连接卡片进入 `SmbBrowserScreen`，加载连接后通过 `SmbBrowserSource` 复用 `BrowserScreen`；`listDirectory` 通过临时 `DiskShare` 读取共享目录，布局、排序、隐藏文件、刷新和网格捏合与本地浏览一致；每次目录切换重新建立连接，后续可改为复用会话。
+- 超时：认证测试 5 秒，远程目录列表 10 秒；均使用独立 `SMBClient`，`finally` 中关闭。
 - 版本策略：
   - `AUTO`：先尝试 SMB 3.1.1 / 3.0.2 / 3.0；只有协商阶段失败才回退 SMB 2.1 / 2.0.2。
   - 认证失败、共享不存在等错误不回退，直接返回明确提示。
@@ -275,14 +278,15 @@ Compose Screen
 - 图片 / 视频 / PDF / APK 缩略图。
 - 全屏图片查看、横向翻页、双指缩放、双击缩放、相邻预加载。
 - SMB 多连接增删改、真实 SMB2 / SMB3 认证、AUTO 回退、方言提示。
+- SMB 共享目录浏览，支持进入子目录、返回上级和刷新。
 - 其他格式文件的外部打开、应用选择与默认应用记忆。
 
 未实现 / 待完善：
 
-- SMB 文件浏览、上传、下载、重命名、删除；首页 SMB 卡片目前不可点击进入。
+- SMB 文件打开、下载、上传、重命名、删除；远程文件目前只展示名称，暂不支持点击打开。
 - SMB 传输队列、断点续传、多通道、实时速度与吞吐统计。
 - SMB 密码加密存储（当前明文，优先级高）。
-- 首页存储卡片容量为静态占位；“回收站”和“设置”入口尚未实现实际功能。
+- 首页“回收站”和“设置”入口尚未实现实际功能。
 - 搜索、多选 / 批量操作、压缩包、存储分析、隐藏文件开关。
 - 排序状态跨启动持久化。
 - 自动化测试（当前无单元测试 / UI 测试，依赖手工验证）。
@@ -302,7 +306,7 @@ Compose Screen
 6. 双指缩放时列数实时变化、提示同步、松手回弹；到 5 / 8 列时抖动并轻微震动；正常切换列数不震动。
 7. 打开图片：无黑屏闪烁、全屏无系统栏；左右翻页、双指缩放、双击缩放 / 复位正常；返回无转场且系统栏恢复。
 8. 打开非图片文件：首次出现应用选择框；“仅一次”不记忆；“始终”后再次打开直接进入；卸载目标应用或使 Component 失效后能回到选择框。
-9. SMB：新增、编辑、删除（两次确认）、连接测试成功提示包含方言；AUTO 在仅支持 SMB2 的服务端能回退；Android 17 上会先申请局域网权限。
+9. SMB：新增、编辑、删除（两次确认）、连接测试成功提示包含方言；点击连接卡片能进入共享根目录，子目录可进入/返回，刷新可用；AUTO 在仅支持 SMB2 的服务端能回退；Android 17 上会先申请局域网权限。
 10. 全程不要清除应用数据，避免丢失已保存连接与布局设置。
 
 测试请使用无敏感信息的临时服务器、临时账号与占位文件；不要把真实凭据、内网地址、设备标识或个人目录写进代码、文档、截图或提交记录。

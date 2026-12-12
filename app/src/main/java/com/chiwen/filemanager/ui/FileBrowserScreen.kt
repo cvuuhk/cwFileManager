@@ -1,14 +1,8 @@
 package com.chiwen.filemanager.ui
 
-import android.Manifest
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -111,7 +105,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -170,7 +163,6 @@ private enum class FileCategory(
 }
 
 // 本地文件浏览器：“内部存储”和“下载”共用，负责目录导航、排序、缩略图与打开分流。
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FileBrowserScreen(
     initialPath: String,
@@ -178,14 +170,34 @@ fun FileBrowserScreen(
     onBack: () -> Unit,
     onOpenImage: (File) -> Unit = {},
 ) {
+    val source = remember(initialPath, rootTitle) {
+        LocalBrowserSource(initialPath, rootTitle)
+    }
+    BrowserScreen(
+        source = source,
+        onBack = onBack,
+        onOpenImage = onOpenImage,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BrowserScreen(
+    source: BrowserSource,
+    onBack: () -> Unit,
+    onOpenImage: (File) -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var preparingImage by remember { mutableStateOf(false) }
-    var currentPath by rememberSaveable(initialPath) { mutableStateOf(initialPath) }
-    val currentDirectory = remember(currentPath) { File(currentPath) }
+    var currentPath by rememberSaveable(source.initialPath) {
+        mutableStateOf(source.initialPath)
+    }
 
-    var hasAccess by remember { mutableStateOf(hasStorageAccess(context)) }
-    var entries by remember { mutableStateOf<List<File>>(emptyList()) }
+    var hasAccess by remember(source) {
+        mutableStateOf(source.hasAccess(context))
+    }
+    var entries by remember { mutableStateOf<List<BrowserEntry>>(emptyList()) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
@@ -270,13 +282,22 @@ fun FileBrowserScreen(
         if (actionHintText == text) actionHintText = null
     }
 
-    val legacyPermissionLauncher = rememberLauncherForActivityResult(
+    val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasAccess = granted
         isRefreshing = false
         showPullRefreshIndicator = false
         reloadToken++
+    }
+
+    // SMB 页面进入时直接申请局域网权限；本地页面保留按钮引导。
+    LaunchedEffect(source, hasAccess) {
+        if (source.autoRequestPermission && !hasAccess) {
+            source.requestAccess(context) { permission ->
+                permissionLauncher.launch(permission)
+            }
+        }
     }
 
     // 从系统设置授权返回时重新检查权限并刷新目录，避免停留在无权限页面。
@@ -289,7 +310,7 @@ fun FileBrowserScreen(
                     // 只有确实离开过页面再回来才刷新，避免普通重组重复读取目录。
                     if (wasPaused) {
                         wasPaused = false
-                        hasAccess = hasStorageAccess(context)
+                        hasAccess = source.hasAccess(context)
                         hasLoaded = false
                         loading = true
                         isRefreshing = false
@@ -308,7 +329,7 @@ fun FileBrowserScreen(
     }
 
     // 路径、权限或刷新令牌变化时重新读取目录。
-    LaunchedEffect(hasAccess, currentPath, reloadToken) {
+    LaunchedEffect(source, hasAccess, currentPath, reloadToken) {
         // 无权限时不访问文件系统，直接展示授权引导页。
         if (!hasAccess) {
             entries = emptyList()
@@ -329,8 +350,8 @@ fun FileBrowserScreen(
         }
 
         try {
-            // 目录读取放到 IO 线程。
-            val loaded = withContext(Dispatchers.IO) { loadDirectory(currentDirectory) }
+            // 本地或 SMB 目录读取统一放到 IO 线程。
+            val loaded = withContext(Dispatchers.IO) { source.list(currentPath) }
             entries = loaded
             errorMessage = null
         } catch (error: CancellationException) {
@@ -366,7 +387,7 @@ fun FileBrowserScreen(
     }
     val sortLabel = "${sortOption.label}${if (ascending) " ↑" else " ↓"}"
 
-    val canGoUp = currentPath != initialPath && currentDirectory.parentFile != null
+    val canGoUp = source.parentPath(currentPath) != null
 
     // 切换目录前先清空旧列表，防止短暂显示上一个目录的内容。
     fun openDirectory(path: String) {
@@ -381,8 +402,9 @@ fun FileBrowserScreen(
 
     // 到达入口根目录后返回上一页，否则先在目录树中向上。
     val navigateUp: () -> Unit = {
-        if (canGoUp) {
-            openDirectory(currentDirectory.parentFile?.absolutePath ?: initialPath)
+        val parent = source.parentPath(currentPath)
+        if (parent != null) {
+            openDirectory(parent)
         } else {
             onBack()
         }
@@ -390,8 +412,9 @@ fun FileBrowserScreen(
 
     // 系统返回键与顶部返回按钮保持相同的“先上翻、再退出”行为。
     BackHandler {
-        if (canGoUp) {
-            openDirectory(currentDirectory.parentFile?.absolutePath ?: initialPath)
+        val parent = source.parentPath(currentPath)
+        if (parent != null) {
+            openDirectory(parent)
         } else {
             onBack()
         }
@@ -404,6 +427,7 @@ fun FileBrowserScreen(
         preparingImage = true
 
         val images = sortedEntries
+            .mapNotNull { it.file }
             .filter { ThumbnailSupport.isViewableImage(it) }
             // 没有可查看图片时至少保证当前文件能打开。
             .ifEmpty { listOf(file) }
@@ -484,13 +508,13 @@ fun FileBrowserScreen(
                     Column {
                         // 入口根目录显示来源名称，子目录显示实际目录名。
                         Text(
-                            text = if (currentPath == initialPath) rootTitle else currentDirectory.name,
+                            text = source.displayTitle(currentPath),
                             style = MaterialTheme.typography.titleLarge,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = currentDirectory.absolutePath,
+                            text = source.displayPath(currentPath),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -624,14 +648,14 @@ fun FileBrowserScreen(
         // 按权限、加载、错误、空目录的优先级决定页面内容。
         when {
             !hasAccess -> PermissionContent(
+                title = source.permissionTitle,
+                message = source.permissionMessage,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),
                 onRequest = {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        openAllFilesAccessSettings(context)
-                    } else {
-                        legacyPermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    source.requestAccess(context) { permission ->
+                        permissionLauncher.launch(permission)
                     }
                 },
             )
@@ -662,7 +686,7 @@ fun FileBrowserScreen(
                     LazyColumn(modifier = Modifier.fillMaxSize()) {
                         item {
                             EmptyDirectoryContent(
-                                directory = currentDirectory,
+                                directoryPath = source.displayPath(currentPath),
                                 modifier = Modifier.fillParentMaxSize(),
                             )
                         }
@@ -812,17 +836,17 @@ fun FileBrowserScreen(
                             }
                             gridItems(
                                 items = sortedEntries,
-                                key = { it.absolutePath },
-                            ) { file ->
+                                key = { it.name },
+                            ) { entry ->
                                 GridFileItem(
-                                    file = file,
+                                    entry = entry,
                                     onOpenDirectory = {
-                                        if (file.isDirectory) {
-                                            openDirectory(file.absolutePath)
+                                        if (entry.isDirectory) {
+                                            openDirectory(source.joinPath(currentPath, entry))
                                         }
                                     },
-                                    onOpenImage = { requestOpenImage(file) },
-                                    onOpenExternal = { requestOpenExternal(file) },
+                                    onOpenImage = { entry.file?.let(::requestOpenImage) },
+                                    onOpenExternal = { entry.file?.let(::requestOpenExternal) },
                                 )
                             }
                         }
@@ -881,16 +905,16 @@ fun FileBrowserScreen(
                                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
                                 )
                             }
-                            items(items = sortedEntries, key = { it.absolutePath }) { file ->
+                            items(items = sortedEntries, key = { it.name }) { entry ->
                                 FileRow(
-                                    file = file,
+                                    entry = entry,
                                     onOpenDirectory = {
-                                        if (file.isDirectory) {
-                                            openDirectory(file.absolutePath)
+                                        if (entry.isDirectory) {
+                                            openDirectory(source.joinPath(currentPath, entry))
                                         }
                                     },
-                                    onOpenImage = { requestOpenImage(file) },
-                                    onOpenExternal = { requestOpenExternal(file) },
+                                    onOpenImage = { entry.file?.let(::requestOpenImage) },
+                                    onOpenExternal = { entry.file?.let(::requestOpenExternal) },
                                 )
                             }
                         }
@@ -1046,26 +1070,27 @@ private fun middleEllipsis(
 // 缩略图优先使用 PDF/APK 自定义解码，其余图片和视频交给 Glide。
 @Composable
 private fun FileThumbnail(
-    file: File,
+    entry: BrowserEntry,
     sizePx: Int,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val category = fileCategory(file)
+    val category = fileCategory(entry.name, entry.isDirectory)
     // 隐藏文件只淡化占位图标；有缩略图时仍正常显示，不做淡化。
-    val isHidden = file.name.startsWith(".")
-    val glideThumbnail = rememberGlideThumbnail(file, sizePx)
+    val isHidden = entry.name.startsWith(".")
+    val file = entry.file
+    val glideThumbnail = if (file != null) rememberGlideThumbnail(file, sizePx) else null
     var documentThumbnail by remember(
-        file.absolutePath,
-        file.length(),
-        file.lastModified(),
+        file?.absolutePath,
+        file?.length(),
+        file?.lastModified(),
         sizePx,
     ) {
         mutableStateOf<Bitmap?>(null)
     }
     // PDF/APK 解码成本较高，放到协程中异步加载，避免阻塞列表滚动。
-    LaunchedEffect(file.absolutePath, file.length(), file.lastModified(), sizePx) {
-        documentThumbnail = if (DocumentThumbnailLoader.supports(file)) {
+    LaunchedEffect(file?.absolutePath, file?.length(), file?.lastModified(), sizePx) {
+        documentThumbnail = if (file != null && DocumentThumbnailLoader.supports(file)) {
             DocumentThumbnailLoader.load(context, file, sizePx)
         } else {
             null
@@ -1099,29 +1124,30 @@ private fun FileThumbnail(
 // 网格项点击按类型分流：目录进入、图片内置查看、其他交给外部应用。
 @Composable
 private fun GridFileItem(
-    file: File,
+    entry: BrowserEntry,
     onOpenDirectory: () -> Unit,
     onOpenImage: () -> Unit,
     onOpenExternal: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val isViewableImage = ThumbnailSupport.isViewableImage(file)
+    val isViewableImage = entry.file?.let(ThumbnailSupport::isViewableImage) == true
+    val hasLocalFile = entry.file != null
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clickable {
+            .clickable(enabled = entry.isDirectory || hasLocalFile) {
                 when {
-                    file.isDirectory -> onOpenDirectory()
+                    entry.isDirectory -> onOpenDirectory()
                     isViewableImage -> onOpenImage()
-                    else -> onOpenExternal()
+                    hasLocalFile -> onOpenExternal()
                 }
             },
         color = MaterialTheme.colorScheme.surface,
     ) {
         Column {
             FileThumbnail(
-                file = file,
+                entry = entry,
                 sizePx = 400,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1129,12 +1155,12 @@ private fun GridFileItem(
             )
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                 FileNameText(
-                    name = file.name,
+                    name = entry.name,
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontWeight = FontWeight.Medium,
                     ),
                     maxLines = 2,
-                    preserveExtension = !file.isDirectory,
+                    preserveExtension = !entry.isDirectory,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -1145,45 +1171,46 @@ private fun GridFileItem(
 // 列表项与网格项保持相同的点击分流规则。
 @Composable
 private fun FileRow(
-    file: File,
+    entry: BrowserEntry,
     onOpenDirectory: () -> Unit,
     onOpenImage: () -> Unit,
     onOpenExternal: () -> Unit,
 ) {
-    val isViewableImage = ThumbnailSupport.isViewableImage(file)
+    val isViewableImage = entry.file?.let(ThumbnailSupport::isViewableImage) == true
+    val hasLocalFile = entry.file != null
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable {
+            .clickable(enabled = entry.isDirectory || hasLocalFile) {
                 when {
-                    file.isDirectory -> onOpenDirectory()
+                    entry.isDirectory -> onOpenDirectory()
                     isViewableImage -> onOpenImage()
-                    else -> onOpenExternal()
+                    hasLocalFile -> onOpenExternal()
                 }
             }
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FileThumbnail(
-            file = file,
+            entry = entry,
             sizePx = 160,
             modifier = Modifier.size(44.dp),
         )
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             FileNameText(
-                name = file.name,
+                name = entry.name,
                 style = MaterialTheme.typography.bodyLarge,
                 maxLines = 1,
-                preserveExtension = !file.isDirectory,
+                preserveExtension = !entry.isDirectory,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        if (file.isDirectory) {
+        if (entry.isDirectory) {
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = "进入 ${file.name}",
+                contentDescription = "进入 ${entry.name}",
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -1195,6 +1222,8 @@ private fun FileRow(
 
 @Composable
 private fun PermissionContent(
+    title: String,
+    message: String,
     modifier: Modifier = Modifier,
     onRequest: () -> Unit,
 ) {
@@ -1211,13 +1240,13 @@ private fun PermissionContent(
         )
         Spacer(Modifier.height(16.dp))
         Text(
-            text = "需要访问本地文件",
+            text = title,
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold,
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "Android 11 及以上需要“所有文件访问”权限，才能浏览本地目录和文件。",
+            text = message,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -1252,7 +1281,7 @@ private fun ErrorContent(
 
 @Composable
 private fun EmptyDirectoryContent(
-    directory: File,
+    directoryPath: String,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -1270,7 +1299,7 @@ private fun EmptyDirectoryContent(
         Text("此目录为空", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(4.dp))
         Text(
-            text = directory.absolutePath,
+            text = directoryPath,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -1278,77 +1307,45 @@ private fun EmptyDirectoryContent(
     }
 }
 
-// Android 11+ 用“所有文件访问”能力判断，旧系统用读存储权限。
-private fun hasStorageAccess(context: Context): Boolean =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        Environment.isExternalStorageManager()
-    } else {
-        ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_EXTERNAL_STORAGE,
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-
-// 优先跳转本应用的全文件访问页；部分 ROM 不支持时退回全局列表。
-private fun openAllFilesAccessSettings(context: Context) {
-    val appSettings = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-        data = Uri.parse("package:${context.packageName}")
-    }
-    runCatching {
-        context.startActivity(appSettings)
-    }.onFailure {
-        try {
-            context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-        } catch (_: Exception) {
-            // 无法打开系统设置时保持当前页面
-        }
-    }
-}
-
-// 先区分路径不存在、不是目录、无权限，方便页面显示具体错误。
-private fun loadDirectory(directory: File): List<File> {
-    if (!directory.exists()) throw IllegalStateException("目录不存在")
-    if (!directory.isDirectory) throw IllegalStateException("路径不是目录")
-    if (!directory.canRead()) throw SecurityException("没有读取此目录的权限")
-    return directory.listFiles()?.toList()
-        ?: throw IllegalStateException("无法列出目录内容")
-}
-
 // 文件夹始终排在文件前，组内再按选择的字段和方向排序。
 private fun sortEntries(
-    entries: List<File>,
+    entries: List<BrowserEntry>,
     option: FileSortOption,
     ascending: Boolean,
-): List<File> {
-    val comparator: Comparator<File> = when (option) {
+): List<BrowserEntry> {
+    val comparator: Comparator<BrowserEntry> = when (option) {
         FileSortOption.NAME -> compareBy {
             it.name.lowercase(Locale.getDefault())
         }
 
         FileSortOption.SIZE -> compareBy {
-            it.length()
+            it.sizeBytes
         }
 
         FileSortOption.DATE -> compareBy {
-            it.lastModified()
+            it.lastModifiedMillis
         }
 
-        FileSortOption.TYPE -> compareBy<File> {
-            if (it.isDirectory) "" else it.extension.lowercase(Locale.getDefault())
+        FileSortOption.TYPE -> compareBy<BrowserEntry> {
+            if (it.isDirectory) {
+                ""
+            } else {
+                it.name.substringAfterLast('.', "").lowercase(Locale.getDefault())
+            }
         }.thenBy {
             it.name.lowercase(Locale.getDefault())
         }
     }
     val directed = if (ascending) comparator else comparator.reversed()
     return entries.sortedWith(
-        compareBy<File> { !it.isDirectory }.then(directed),
+        compareBy<BrowserEntry> { !it.isDirectory }.then(directed),
     )
 }
 
 // 分类只影响图标与底色，不参与实际打开逻辑。
-private fun fileCategory(file: File): FileCategory {
-    if (file.isDirectory) return FileCategory.FOLDER
-    return when (file.extension.lowercase(Locale.getDefault())) {
+private fun fileCategory(name: String, isDirectory: Boolean): FileCategory {
+    if (isDirectory) return FileCategory.FOLDER
+    return when (name.substringAfterLast('.', "").lowercase(Locale.getDefault())) {
         "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg" ->
             FileCategory.IMAGE
 

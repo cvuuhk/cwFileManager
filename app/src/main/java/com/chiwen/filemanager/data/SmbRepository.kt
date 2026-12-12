@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.hierynomus.mserref.NtStatus
+import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.mssmb2.SMB2Dialect
 import com.hierynomus.mssmb2.SMB2MessageCommandCode
@@ -15,14 +16,17 @@ import com.hierynomus.protocol.transport.TransportException
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.share.DiskShare
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.UnknownHostException
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -34,6 +38,10 @@ class SmbRepository(private val context: Context) {
     val connections: Flow<List<SmbConnection>> = context.smbDataStore.data.map { preferences ->
         readConnections(preferences)
     }
+
+    // 远程浏览页通过 id 重新读取连接，避免把密码放进导航参数。
+    suspend fun connectionById(connectionId: String): SmbConnection? =
+        connections.first().firstOrNull { it.id == connectionId }
 
     // 新增或更新连接：id 命中时原位替换，未命中才追加，避免编辑后条目顺序变化。
     suspend fun upsert(connection: SmbConnection) {
@@ -96,6 +104,126 @@ class SmbRepository(private val context: Context) {
 
             is SmbAttempt.Failure -> SmbTestResult.Failure(attempt.message)
         }
+    }
+
+    /**
+     * 读取共享内的目录列表。
+     * path 为空表示共享根目录，子目录使用反斜杠分隔。
+     */
+    suspend fun listDirectory(
+        connection: SmbConnection,
+        path: String,
+        timeoutMillis: Int = 10_000,
+    ): SmbListResult = withContext(Dispatchers.IO) {
+        if (connection.share.isBlank()) {
+            return@withContext SmbListResult.Failure("该连接未设置共享名称，请先编辑连接")
+        }
+
+        val primaryDialects = when (connection.version) {
+            SmbVersion.SMB2 -> SMB2_DIALECTS
+            else -> SMB3_DIALECTS
+        }
+
+        try {
+            SmbListResult.Success(
+                listDirectoryWithDialects(connection, path, primaryDialects, timeoutMillis),
+            )
+        } catch (error: Exception) {
+            // AUTO 模式仅在协议协商失败时回退 SMB2。
+            if (connection.version == SmbVersion.AUTO && error.isNegotiationFailureForAuto()) {
+                try {
+                    SmbListResult.Success(
+                        listDirectoryWithDialects(
+                            connection,
+                            path,
+                            SMB2_DIALECTS,
+                            timeoutMillis,
+                        ),
+                    )
+                } catch (fallbackError: Exception) {
+                    SmbListResult.Failure(describeListError(fallbackError))
+                }
+            } else {
+                SmbListResult.Failure(describeListError(error))
+            }
+        }
+    }
+
+    private fun listDirectoryWithDialects(
+        connection: SmbConnection,
+        path: String,
+        dialects: Array<SMB2Dialect>,
+        timeoutMillis: Int,
+    ): List<SmbRemoteEntry> {
+        val config = SmbConfig.builder()
+            .withTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+            .withSoTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+            .withDialects(*dialects)
+            .build()
+        val client = SMBClient(config)
+        var share: DiskShare? = null
+
+        try {
+            val server = client.connect(connection.host, connection.port)
+            val session = server.authenticate(
+                AuthenticationContext(
+                    connection.username,
+                    connection.password.toCharArray(),
+                    null,
+                ),
+            )
+            val openedShare = session.connectShare(
+                connection.share.trim().trim('\\', '/'),
+            )
+            if (openedShare !is DiskShare) {
+                runCatching { openedShare.close() }
+                throw IllegalStateException("该共享不是磁盘目录")
+            }
+            share = openedShare
+
+            val normalizedPath = path.trim('\\', '/')
+            return openedShare.list(normalizedPath)
+                .asSequence()
+                .mapNotNull { info ->
+                    val name = info.fileName
+                    if (name.isNullOrBlank() || name == "." || name == "..") {
+                        return@mapNotNull null
+                    }
+                    SmbRemoteEntry(
+                        name = name,
+                        isDirectory = (
+                            info.fileAttributes and
+                                FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value
+                            ) != 0L,
+                        sizeBytes = info.endOfFile,
+                        lastModifiedMillis = info.lastWriteTime.toEpochMillis(),
+                    )
+                }
+                .sortedWith(
+                    compareBy<SmbRemoteEntry> { !it.isDirectory }
+                        .thenBy { it.name.lowercase(Locale.getDefault()) },
+                )
+                .toList()
+        } finally {
+            runCatching { share?.close() }
+            runCatching { client.close() }
+        }
+    }
+
+    private fun Throwable.isNegotiationFailureForAuto(): Boolean = when (this) {
+        is SMBApiException -> failedCommand == SMB2MessageCommandCode.SMB2_NEGOTIATE
+        is TransportException ->
+            message?.lowercase()?.let { it.contains("negotiat") || it.contains("dialect") } == true
+
+        else -> false
+    }
+
+    private fun describeListError(error: Throwable): String = when (error) {
+        is SMBApiException -> describeSmbError(error)
+        is UnknownHostException -> "无法解析主机地址"
+        is TransportException -> "无法连接 SMB 服务器：${error.message ?: "网络错误"}"
+        is IOException -> error.message ?: "网络错误"
+        else -> error.message ?: "无法读取远程目录"
     }
 
     // 每次测试使用独立的 SMBClient，保证超时和协议选择互不影响。
@@ -303,4 +431,17 @@ sealed interface SmbTestResult {
     ) : SmbTestResult
 
     data class Failure(val message: String) : SmbTestResult
+}
+
+data class SmbRemoteEntry(
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModifiedMillis: Long,
+)
+
+sealed interface SmbListResult {
+    data class Success(val entries: List<SmbRemoteEntry>) : SmbListResult
+
+    data class Failure(val message: String) : SmbListResult
 }
