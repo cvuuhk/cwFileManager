@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -108,8 +109,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bumptech.glide.Glide
 import com.bumptech.glide.signature.ObjectKey
 import com.chiwen.filemanager.util.DocumentThumbnailLoader
+import com.chiwen.filemanager.util.ExternalFileOpener
 import com.chiwen.filemanager.util.ImageGallerySession
 import com.chiwen.filemanager.util.ImagePreviewCache
+import com.chiwen.filemanager.util.OpenWithApp
 import com.chiwen.filemanager.util.ThumbnailSupport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -130,6 +133,13 @@ private const val PREF_GRID_COLUMNS = "grid_columns"
 private const val MIN_GRID_COLUMNS = 5
 private const val MAX_GRID_COLUMNS = 8
 private const val DEFAULT_GRID_COLUMNS = 5
+
+private data class OpenWithRequest(
+    val file: File,
+    val uri: Uri,
+    val mimeType: String,
+    val apps: List<OpenWithApp>,
+)
 
 private enum class FileSortOption(val label: String) {
     NAME("名称"),
@@ -181,6 +191,8 @@ fun FileBrowserScreen(
     val preferences = remember {
         context.getSharedPreferences(BROWSER_PREFERENCES, Context.MODE_PRIVATE)
     }
+    val externalFileOpener = remember { ExternalFileOpener(context) }
+    var openWithRequest by remember { mutableStateOf<OpenWithRequest?>(null) }
     var isGrid by rememberSaveable {
         mutableStateOf(preferences.getBoolean(PREF_IS_GRID, true))
     }
@@ -348,6 +360,38 @@ fun FileBrowserScreen(
                 preparingImage = false
             }
             onOpenImage(file)
+        }
+    }
+
+    fun requestOpenExternal(file: File) {
+        val mimeType = externalFileOpener.mimeTypeFor(file)
+        val uri = externalFileOpener.uriFor(file)
+        if (uri == null) {
+            Toast.makeText(context, "无法生成文件访问地址", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val rememberedComponent = externalFileOpener.rememberedComponent(mimeType)
+        if (rememberedComponent != null &&
+            externalFileOpener.launch(uri, mimeType, rememberedComponent)
+        ) {
+            return
+        }
+
+        scope.launch {
+            val apps = withContext(Dispatchers.IO) {
+                externalFileOpener.queryApps(uri, mimeType)
+            }
+            if (apps.isEmpty()) {
+                Toast.makeText(context, "没有可打开此文件的应用", Toast.LENGTH_SHORT).show()
+            } else {
+                openWithRequest = OpenWithRequest(
+                    file = file,
+                    uri = uri,
+                    mimeType = mimeType,
+                    apps = apps,
+                )
+            }
         }
     }
 
@@ -607,6 +651,7 @@ fun FileBrowserScreen(
                                 }
                             },
                             onOpenImage = { requestOpenImage(file) },
+                            onOpenExternal = { requestOpenExternal(file) },
                         )
                     }
                 }
@@ -661,11 +706,34 @@ fun FileBrowserScreen(
                                 }
                             },
                             onOpenImage = { requestOpenImage(file) },
+                            onOpenExternal = { requestOpenExternal(file) },
                         )
                     }
                 }
             }
         }
+    }
+
+    openWithRequest?.let { request ->
+        OpenWithDialog(
+            file = request.file,
+            apps = request.apps,
+            onDismiss = { openWithRequest = null },
+            onOpenOnce = { app ->
+                openWithRequest = null
+                if (!externalFileOpener.launch(request.uri, request.mimeType, app.component)) {
+                    Toast.makeText(context, "打开失败", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onAlways = { app ->
+                externalFileOpener.saveDefault(request.mimeType, app.component)
+                openWithRequest = null
+                if (!externalFileOpener.launch(request.uri, request.mimeType, app.component)) {
+                    externalFileOpener.clearDefault(request.mimeType)
+                    Toast.makeText(context, "打开失败，已清除默认应用", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
     }
 }
 
@@ -737,19 +805,20 @@ private fun GridFileItem(
     file: File,
     onOpenDirectory: () -> Unit,
     onOpenImage: () -> Unit,
+    onOpenExternal: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val isViewableImage = ThumbnailSupport.isViewableImage(file)
-    val itemClickable = file.isDirectory || isViewableImage
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
-            .clickable(enabled = itemClickable) {
+            .clickable {
                 when {
                     file.isDirectory -> onOpenDirectory()
                     isViewableImage -> onOpenImage()
+                    else -> onOpenExternal()
                 }
             },
         shape = RoundedCornerShape(18.dp),
@@ -792,17 +861,18 @@ private fun FileRow(
     file: File,
     onOpenDirectory: () -> Unit,
     onOpenImage: () -> Unit,
+    onOpenExternal: () -> Unit,
 ) {
     val isViewableImage = ThumbnailSupport.isViewableImage(file)
-    val rowClickable = file.isDirectory || isViewableImage
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = rowClickable) {
+            .clickable {
                 when {
                     file.isDirectory -> onOpenDirectory()
                     isViewableImage -> onOpenImage()
+                    else -> onOpenExternal()
                 }
             }
             .padding(horizontal = 20.dp, vertical = 10.dp),
