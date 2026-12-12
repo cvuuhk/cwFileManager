@@ -28,6 +28,15 @@ object ThumbnailSupport {
         return extension == "pdf" || extension == "apk"
     }
 
+    fun isViewableImage(file: File): Boolean {
+        if (file.isDirectory) return false
+        return extensionOf(file) in viewableImageExtensions
+    }
+
+    private val viewableImageExtensions = setOf(
+        "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif",
+    )
+
     private fun extensionOf(file: File): String =
         file.extension.lowercase(Locale.getDefault())
 }

@@ -63,6 +63,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,8 +82,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.bumptech.glide.Glide
+import com.bumptech.glide.signature.ObjectKey
 import com.chiwen.filemanager.util.DocumentThumbnailLoader
+import com.chiwen.filemanager.util.ImagePreviewCache
+import com.chiwen.filemanager.util.ThumbnailSupport
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -118,8 +124,11 @@ fun FileBrowserScreen(
     initialPath: String,
     rootTitle: String,
     onBack: () -> Unit,
+    onOpenImage: (File) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var preparingImage by remember { mutableStateOf(false) }
     var currentPath by rememberSaveable(initialPath) { mutableStateOf(initialPath) }
     val currentDirectory = remember(currentPath) { File(currentPath) }
 
@@ -354,6 +363,37 @@ fun FileBrowserScreen(
                                 openDirectory(file.absolutePath)
                             }
                         },
+                        onOpenImage = {
+                            if (!preparingImage) {
+                                preparingImage = true
+                                scope.launch {
+                                    val future = Glide.with(context)
+                                        .asBitmap()
+                                        .load(file)
+                                        .override(2048, 2048)
+                                        .fitCenter()
+                                        .signature(ObjectKey(ImagePreviewCache.key(file)))
+                                        .submit()
+                                    try {
+                                        val decoded = withContext(Dispatchers.IO) {
+                                            future.get()
+                                        }
+                                        val owned = withContext(Dispatchers.Default) {
+                                            decoded.copy(Bitmap.Config.ARGB_8888, false)
+                                        }
+                                        if (owned != null) {
+                                            ImagePreviewCache.put(file, owned)
+                                        }
+                                    } catch (_: Exception) {
+                                        // 查看页会按需重新加载
+                                    } finally {
+                                        Glide.with(context).clear(future)
+                                        preparingImage = false
+                                    }
+                                    onOpenImage(file)
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -365,9 +405,12 @@ fun FileBrowserScreen(
 private fun FileRow(
     file: File,
     onOpenDirectory: () -> Unit,
+    onOpenImage: () -> Unit,
 ) {
     val context = LocalContext.current
     val category = fileCategory(file)
+    val isViewableImage = ThumbnailSupport.isViewableImage(file)
+    val rowClickable = file.isDirectory || isViewableImage
     val glideThumbnail = rememberGlideThumbnail(file)
     var documentThumbnail by remember(file.absolutePath, file.length(), file.lastModified()) {
         mutableStateOf<Bitmap?>(null)
@@ -384,10 +427,12 @@ private fun FileRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(
-                enabled = file.isDirectory,
-                onClick = onOpenDirectory,
-            )
+            .clickable(enabled = rowClickable) {
+                when {
+                    file.isDirectory -> onOpenDirectory()
+                    isViewableImage -> onOpenImage()
+                }
+            }
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

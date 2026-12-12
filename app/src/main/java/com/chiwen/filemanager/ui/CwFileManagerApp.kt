@@ -1,9 +1,12 @@
 package com.chiwen.filemanager.ui
 
+import android.app.ActivityOptions
+import android.content.Intent
 import android.os.Environment
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -35,6 +38,7 @@ fun CwFileManagerApp() {
                 navArgument("root") { type = NavType.StringType },
             ),
         ) { entry ->
+            val context = LocalContext.current
             val root = entry.arguments?.getString("root").orEmpty()
             val initialDirectory = if (root == "downloads") {
                 downloadsDirectory()
@@ -45,6 +49,14 @@ fun CwFileManagerApp() {
                 initialPath = initialDirectory.absolutePath,
                 rootTitle = if (root == "downloads") "下载" else "内部存储",
                 onBack = { navController.popBackStack() },
+                onOpenImage = { file ->
+                    val intent = Intent(context, ImageActivity::class.java)
+                        .putExtra(ImageActivity.EXTRA_PATH, file.absolutePath)
+                    context.startActivity(
+                        intent,
+                        ActivityOptions.makeCustomAnimation(context, 0, 0).toBundle(),
+                    )
+                },
             )
         }
     }
