@@ -10,6 +10,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.mssmb2.SMB2Dialect
+import com.hierynomus.mssmb2.SMB2MessageCommandCode
 import com.hierynomus.protocol.transport.TransportException
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
@@ -63,26 +64,48 @@ class SmbRepository(private val context: Context) {
         connection: SmbConnection,
         timeoutMillis: Int = 5_000,
     ): SmbTestResult = withContext(Dispatchers.IO) {
-        val configBuilder = SmbConfig.builder()
-            .withTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
-            .withSoTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+        val attempt = when (connection.version) {
+            SmbVersion.AUTO -> {
+                val smb3 = attemptConnection(connection, SMB3_DIALECTS, timeoutMillis)
+                if (smb3 is SmbAttempt.Success) {
+                    smb3
+                } else {
+                    val failure = smb3 as SmbAttempt.Failure
+                    if (failure.fallbackToSmb2) {
+                        attemptConnection(connection, SMB2_DIALECTS, timeoutMillis)
+                    } else {
+                        failure
+                    }
+                }
+            }
 
-        when (connection.version) {
-            SmbVersion.AUTO -> Unit
-            SmbVersion.SMB3 -> configBuilder.withDialects(
-                SMB2Dialect.SMB_3_1_1,
-                SMB2Dialect.SMB_3_0_2,
-                SMB2Dialect.SMB_3_0,
-            )
-
-            SmbVersion.SMB2 -> configBuilder.withDialects(
-                SMB2Dialect.SMB_2_1,
-                SMB2Dialect.SMB_2_0_2,
-            )
+            SmbVersion.SMB3 -> attemptConnection(connection, SMB3_DIALECTS, timeoutMillis)
+            SmbVersion.SMB2 -> attemptConnection(connection, SMB2_DIALECTS, timeoutMillis)
         }
 
-        val client = SMBClient(configBuilder.build())
-        try {
+        when (attempt) {
+            is SmbAttempt.Success -> SmbTestResult.Success(
+                shareTested = attempt.shareTested,
+                dialect = attempt.dialect.displayName(),
+            )
+
+            is SmbAttempt.Failure -> SmbTestResult.Failure(attempt.message)
+        }
+    }
+
+    private fun attemptConnection(
+        connection: SmbConnection,
+        dialects: Array<SMB2Dialect>,
+        timeoutMillis: Int,
+    ): SmbAttempt {
+        val config = SmbConfig.builder()
+            .withTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+            .withSoTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+            .withDialects(*dialects)
+            .build()
+        val client = SMBClient(config)
+
+        return try {
             val server = client.connect(connection.host, connection.port)
             val authentication = AuthenticationContext(
                 connection.username,
@@ -96,17 +119,26 @@ class SmbRepository(private val context: Context) {
                 session.connectShare(shareName).close()
             }
 
-            SmbTestResult.Success(shareTested = shareName.isNotEmpty())
+            SmbAttempt.Success(
+                shareTested = shareName.isNotEmpty(),
+                dialect = server.negotiatedProtocol.dialect,
+            )
         } catch (error: SMBApiException) {
-            SmbTestResult.Failure(describeSmbError(error))
+            SmbAttempt.Failure(
+                message = describeSmbError(error),
+                fallbackToSmb2 = error.failedCommand == SMB2MessageCommandCode.SMB2_NEGOTIATE,
+            )
         } catch (_: UnknownHostException) {
-            SmbTestResult.Failure("无法解析主机地址")
+            SmbAttempt.Failure("无法解析主机地址")
         } catch (error: TransportException) {
-            SmbTestResult.Failure("无法建立 SMB 连接：${error.message ?: "网络错误"}")
+            SmbAttempt.Failure(
+                message = "无法建立 SMB 连接：${error.message ?: "网络错误"}",
+                fallbackToSmb2 = error.isNegotiationFailure(),
+            )
         } catch (error: IOException) {
-            SmbTestResult.Failure(error.message ?: "网络错误")
+            SmbAttempt.Failure(error.message ?: "网络错误")
         } catch (error: RuntimeException) {
-            SmbTestResult.Failure("SMB 测试失败：${error.message ?: error.javaClass.simpleName}")
+            SmbAttempt.Failure("SMB 测试失败：${error.message ?: error.javaClass.simpleName}")
         } finally {
             try {
                 client.close()
@@ -116,12 +148,40 @@ class SmbRepository(private val context: Context) {
         }
     }
 
+    private fun TransportException.isNegotiationFailure(): Boolean {
+        val text = message?.lowercase().orEmpty()
+        return text.contains("negotiat") || text.contains("dialect")
+    }
+
     private fun describeSmbError(error: SMBApiException): String = when (error.status) {
         NtStatus.STATUS_LOGON_FAILURE -> "用户名或密码错误"
         NtStatus.STATUS_ACCESS_DENIED -> "认证成功，但访问被拒绝"
         NtStatus.STATUS_BAD_NETWORK_NAME -> "共享不存在或名称错误"
         NtStatus.STATUS_OBJECT_NAME_NOT_FOUND -> "共享路径不存在"
+        NtStatus.STATUS_NOT_SUPPORTED -> "服务器不支持所选的 SMB 版本"
+        NtStatus.STATUS_INVALID_PARAMETER -> "服务器拒绝了 SMB 协议协商"
         else -> "SMB 错误：${error.status ?: error.message}"
+    }
+
+    private fun SMB2Dialect.displayName(): String = when (this) {
+        SMB2Dialect.SMB_3_1_1 -> "SMB 3.1.1"
+        SMB2Dialect.SMB_3_0_2 -> "SMB 3.0.2"
+        SMB2Dialect.SMB_3_0 -> "SMB 3.0"
+        SMB2Dialect.SMB_2_1 -> "SMB 2.1"
+        SMB2Dialect.SMB_2_0_2 -> "SMB 2.0.2"
+        else -> name.replace('_', ' ')
+    }
+
+    private sealed interface SmbAttempt {
+        data class Success(
+            val shareTested: Boolean,
+            val dialect: SMB2Dialect,
+        ) : SmbAttempt
+
+        data class Failure(
+            val message: String,
+            val fallbackToSmb2: Boolean = false,
+        ) : SmbAttempt
     }
 
     private fun readConnections(preferences: Preferences): List<SmbConnection> {
@@ -201,6 +261,16 @@ class SmbRepository(private val context: Context) {
     private companion object {
         const val LEGACY_ID = "legacy-smb"
 
+        val SMB3_DIALECTS = arrayOf(
+            SMB2Dialect.SMB_3_1_1,
+            SMB2Dialect.SMB_3_0_2,
+            SMB2Dialect.SMB_3_0,
+        )
+        val SMB2_DIALECTS = arrayOf(
+            SMB2Dialect.SMB_2_1,
+            SMB2Dialect.SMB_2_0_2,
+        )
+
         val KEY_CONNECTIONS = stringPreferencesKey("connections")
 
         val KEY_LEGACY_DISPLAY_NAME = stringPreferencesKey("display_name")
@@ -213,6 +283,10 @@ class SmbRepository(private val context: Context) {
 }
 
 sealed interface SmbTestResult {
-    data class Success(val shareTested: Boolean) : SmbTestResult
+    data class Success(
+        val shareTested: Boolean,
+        val dialect: String,
+    ) : SmbTestResult
+
     data class Failure(val message: String) : SmbTestResult
 }

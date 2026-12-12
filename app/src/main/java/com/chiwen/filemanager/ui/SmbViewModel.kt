@@ -43,9 +43,9 @@ class SmbViewModel(application: Application) : AndroidViewModel(application) {
             testState = when (val result = repository.testConnection(connection)) {
                 is SmbTestResult.Success -> SmbTestUiState.Success(
                     if (result.shareTested) {
-                        "SMB 认证成功，共享可访问"
+                        "SMB 认证成功（${result.dialect}），共享可访问"
                     } else {
-                        "SMB 认证成功"
+                        "SMB 认证成功（${result.dialect}）"
                     },
                 )
 
