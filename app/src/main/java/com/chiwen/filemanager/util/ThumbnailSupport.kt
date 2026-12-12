@@ -31,15 +31,18 @@ object ThumbnailSupport {
     }
 
     // 内置看图只处理常见位图格式；SVG 等特殊格式交给外部应用。
-    fun isViewableImage(file: File): Boolean {
-        if (file.isDirectory) return false
-        return extensionOf(file) in viewableImageExtensions
-    }
+    fun isViewableImage(file: File): Boolean =
+        !file.isDirectory && isViewableImageName(file.name)
+
+    fun isViewableImageName(name: String): Boolean =
+        extensionOf(name) in viewableImageExtensions
 
     private val viewableImageExtensions = setOf(
         "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif",
     )
 
-    private fun extensionOf(file: File): String =
-        file.extension.lowercase(Locale.getDefault())
+    private fun extensionOf(file: File): String = extensionOf(file.name)
+
+    private fun extensionOf(name: String): String =
+        name.substringAfterLast('.', "").lowercase(Locale.getDefault())
 }

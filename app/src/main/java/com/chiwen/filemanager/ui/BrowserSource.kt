@@ -51,6 +51,9 @@ interface BrowserSource {
 
     val supportsRemoteActions: Boolean get() = false
 
+    // 已落盘的本地副本；用于避免打开同一文件时再次显示进度。
+    fun cachedLocalFile(entry: BrowserEntry, parentPath: String): File? = entry.file
+
     // 远程缩略图使用的本地副本；本地文件直接返回原文件。
     suspend fun previewFile(
         entry: BrowserEntry,
@@ -149,7 +152,7 @@ class LocalBrowserSource(
 
 class SmbBrowserSource(
     private val context: Context,
-    private val connection: SmbConnection,
+    val connection: SmbConnection,
     private val repository: SmbRepository,
 ) : BrowserSource {
 
@@ -165,6 +168,17 @@ class SmbBrowserSource(
     private val previewCacheDir = File(context.cacheDir, "smb_previews").apply { mkdirs() }
     private val openCacheDir = File(context.cacheDir, "smb_open").apply { mkdirs() }
     private val previewSemaphore = Semaphore(10)
+
+    init {
+        // 清理异常中断后遗留的临时文件，避免缓存目录持续膨胀。
+        val cutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+        previewCacheDir.listFiles()
+            ?.filter { it.name.endsWith(".part") && it.lastModified() < cutoff }
+            ?.forEach { it.delete() }
+        openCacheDir.listFiles()
+            ?.filter { it.name.endsWith(".part") && it.lastModified() < cutoff }
+            ?.forEach { it.delete() }
+    }
 
     override suspend fun list(path: String): List<BrowserEntry> {
         return when (val result = repository.listDirectory(connection, path)) {
@@ -217,16 +231,31 @@ class SmbBrowserSource(
         }
     }
 
+    override fun cachedLocalFile(entry: BrowserEntry, parentPath: String): File? {
+        if (entry.isDirectory) return null
+        val remotePath = joinPath(parentPath, entry)
+        val target = if (isPreviewable(entry.name)) {
+            previewCacheFile(entry, remotePath)
+        } else {
+            openCacheFile(entry, remotePath)
+        }
+        return target.takeIf { isUsableCache(it, entry) }
+    }
+
     override suspend fun previewFile(
         entry: BrowserEntry,
         parentPath: String,
         onProgress: (Long, Long) -> Unit,
     ): File? {
         if (!isPreviewable(entry.name)) return null
+        val remotePath = joinPath(parentPath, entry)
+        val target = previewCacheFile(entry, remotePath)
+        // 缓存命中不占用下载许可，避免被其他图片的下载任务排队阻塞。
+        if (isUsableCache(target, entry)) return target
+
         return previewSemaphore.withPermit {
-            val remotePath = joinPath(parentPath, entry)
-            val target = previewCacheFile(entry, remotePath)
-            if (target.isFile && target.length() == entry.sizeBytes) {
+            // 等待期间其他任务可能已经完成同一张图片的下载。
+            if (isUsableCache(target, entry)) {
                 return@withPermit target
             }
 
@@ -264,7 +293,7 @@ class SmbBrowserSource(
         }
         val remotePath = joinPath(parentPath, entry)
         val target = openCacheFile(entry, remotePath)
-        if (target.isFile && target.length() == entry.sizeBytes) {
+        if (isUsableCache(target, entry)) {
             return target
         }
 
@@ -300,7 +329,7 @@ class SmbBrowserSource(
         val temp = File(directory, "${target.name}.part")
         val cached = if (isPreviewable(entry.name)) {
             previewCacheFile(entry, remotePath).takeIf {
-                it.isFile && it.length() == entry.sizeBytes
+                isUsableCache(it, entry)
             }
         } else {
             null
@@ -335,6 +364,9 @@ class SmbBrowserSource(
         return target
     }
 
+    private fun isUsableCache(file: File, entry: BrowserEntry): Boolean =
+        file.isFile && file.length() == entry.sizeBytes
+
     private fun previewCacheFile(entry: BrowserEntry, remotePath: String): File {
         val key = "$remotePath|${entry.sizeBytes}|${entry.lastModifiedMillis}"
         val extension = entry.name.substringAfterLast('.', "").lowercase()
@@ -352,7 +384,7 @@ class SmbBrowserSource(
     }
 
     private fun prunePreviewCache(keep: File? = null) {
-        val maxBytes = 256L * 1024 * 1024
+        val maxBytes = 2L * 1024 * 1024 * 1024
         val files = previewCacheDir.listFiles()
             ?.filterNot { it.name.endsWith(".part") }
             ?.sortedBy { it.lastModified() }

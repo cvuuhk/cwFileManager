@@ -89,7 +89,8 @@ app/src/main/java/com/chiwen/filemanager/
 ├── MainActivity.kt                     # 入口 Activity，edge-to-edge + 主题
 ├── data/
 │   ├── SmbConnection.kt                # 连接数据模型、版本枚举
-│   └── SmbRepository.kt                # DataStore 读写、SMBJ 认证测试、目录列表、旧数据迁移
+│   ├── SmbSessionPool.kt               # SMBClient / Session / DiskShare 连接池、会话复用、闲置回收
+│   └── SmbRepository.kt                # DataStore 读写、SMBJ 认证测试、目录列表、文件下载、旧数据迁移
 ├── ui/
 │   ├── CwFileManagerApp.kt             # NavHost、路由、无转场导航、启动看图 Activity
 │   ├── HomeScreen.kt                   # 首页：存储卡片、本地入口、SMB 列表与增删改
@@ -101,12 +102,12 @@ app/src/main/java/com/chiwen/filemanager/
 │   ├── GlideThumbnail.kt               # 图片 / 视频 Glide 缩略图 Composable
 │   ├── OpenWithDialog.kt               # “仅一次 / 始终”应用选择框
 │   ├── ImageActivity.kt                # 看图 Activity，透明系统栏与无转场退出
-│   ├── ImageViewerScreen.kt            # 横向图库、缩放、双击、预加载
+│   ├── ImageViewerScreen.kt            # 本地 / SMB 横向图库、按需加载、缩放、双击、预加载
 │   └── theme/Theme.kt                  # Material 3 动态取色与明暗主题
 └── util/
     ├── ThumbnailSupport.kt             # 扩展名 → 缩略图 / 可查看图片 / 视频判定
     ├── DocumentThumbnailLoader.kt      # PDF 首页与 APK 图标缩略图（LruCache + 并发限制）
-    ├── ImageGallerySession.kt          # 浏览器 → 看图页的图片列表、索引与返回时跳过刷新标记
+    ├── ImageGallerySession.kt          # 浏览器 → 看图页的本地/SMB 图片列表、索引与返回时跳过刷新标记
     ├── ImagePreviewCache.kt            # 单张预解码 Bitmap 交接，避免进入后黑屏
     └── ExternalFileOpener.kt           # MIME 判定、FileProvider URI、应用查询与默认应用记忆
 ```
@@ -150,9 +151,10 @@ Compose Screen
 - 数据模型：`SmbConnection(displayName, host, port, username, password, share, version, id)`，默认端口 445。
 - 存储：DataStore Preferences，文件 `smb_connection`，键 `connections`，值为 JSON 数组；同时兼容旧版单连接键，读取后会在下次写入时清理旧键。
 - 认证：使用 SMBJ 真实 `connect + authenticate`；填写共享名时额外 `connectShare` 后立即关闭，只验证访问权限，**不读写任何文件**。
-- 目录浏览：点击首页连接卡片进入 `SmbBrowserScreen`，加载连接后通过 `SmbBrowserSource` 复用 `BrowserScreen`；`listDirectory` 通过临时 `DiskShare` 读取共享目录，布局、排序、隐藏文件、刷新和网格捏合与本地浏览一致；每次目录切换重新建立连接，后续可改为复用会话。
-- 远程文件：图片 / PDF / APK 首次缩略图会完整下载到 `cache/smb_previews`（上限 256MB，最多 10 个并发），再复用本地 Glide / 文档缩略图管线；点击远程文件默认直接打开，长按显示打开 / 下载操作框；打开时复用预览缓存或下载到 `cache/smb_open`，下载保存到公共下载目录（无权限时回退应用外部目录）。
-- 超时：认证测试 5 秒，目录列表 10 秒，文件传输 120 秒；均使用独立 `SMBClient`，`finally` 中关闭。
+- 目录浏览：点击首页连接卡片进入 `SmbBrowserScreen`，加载连接后通过 `SmbBrowserSource` 复用 `BrowserScreen`；`listDirectory` 通过连接池中的 `DiskShare` 读取共享目录，布局、排序、隐藏文件、刷新和网格捏合与本地浏览一致。
+- 连接池：`SmbSessionPool` 按连接配置复用 `SMBClient / Session / DiskShare`，同配置最多 10 个池化 Share；每次操作独占租用一个 Share，闲置 5 分钟回收；编辑或删除连接时关闭该连接的池化会话；AUTO 协商仍在建池时回退 SMB2。
+- 远程文件：图片 / PDF / APK 首次缩略图会完整下载到 `cache/smb_previews`（上限 2GB，最多 10 个并发），再复用本地 Glide / 文档缩略图管线；缓存命中直接返回，不占用下载许可；点击远程文件默认直接打开，长按显示打开 / 下载操作框；打开时复用预览缓存或下载到 `cache/smb_open`，下载保存到公共下载目录（无权限时回退应用外部目录）。
+- 超时：认证测试使用 5 秒独立 `SMBClient`；连接池建连/请求超时 15 秒，Socket 读取超时 120 秒。
 - 版本策略：
   - `AUTO`：先尝试 SMB 3.1.1 / 3.0.2 / 3.0；只有协商阶段失败才回退 SMB 2.1 / 2.0.2。
   - 认证失败、共享不存在等错误不回退，直接返回明确提示。
@@ -186,7 +188,8 @@ Compose Screen
 
 ### 6.4 图片查看
 
-- 入口：`FileBrowserScreen.requestOpenImage` 收集当前目录所有可查看图片，写入 `ImageGallerySession`，并用 Glide 预解码当前图片 2048px 后放入 `ImagePreviewCache`，然后启动 `ImageActivity`。
+- 入口：`BrowserScreen.requestOpenImage` 收集当前目录所有可查看图片，写入 `ImageGallerySession`，并用 Glide 预解码当前图片 2048px 后放入 `ImagePreviewCache`，然后启动 `ImageActivity`。
+- SMB 图片：`RemoteImageGalleryScreen` 按需调用 `SmbBrowserSource.openFile` 下载到预览缓存；已通过缩略图下载过的图片直接命中缓存，切换左右页时不会重复下载。
 - `ImageActivity` 使用 `Theme.ChiwenImageViewer`：黑色背景、无 ActionBar；状态栏和导航栏始终显示，但背景透明、浮在图片之上，图片内容延伸到系统栏下面。
 - 退出时直接 `finish()`，不再等待系统栏恢复；通过 `overridePendingTransition(0, 0)` 与启动时的 `ActivityOptions.makeCustomAnimation(0, 0)` 保证无转场。
 - 横向 `HorizontalPager`，`beyondViewportPageCount = 1`，相邻图片提前 `preload`。
@@ -277,15 +280,16 @@ Compose Screen
 - 列表 / 网格切换与列数持久化。
 - 网格双指实时调列（5–8），边界抖动与触感。
 - 图片 / 视频 / PDF / APK 缩略图。
-- 全屏图片查看、横向翻页、双指缩放、双击缩放、相邻预加载。
+- 本地 / SMB 全屏图片查看、横向翻页、双指缩放、双击缩放、相邻预加载。
 - SMB 多连接增删改、真实 SMB2 / SMB3 认证、AUTO 回退、方言提示。
 - SMB 共享目录浏览，支持进入子目录、返回上级和刷新。
+- SMB 连接池复用 Session / Share，减少重复 Negotiate、认证和 Tree Connect。
 - SMB 远程缩略图（图片 / PDF / APK）、下载后打开、保存到本地下载目录。
 - 其他格式文件的外部打开、应用选择与默认应用记忆。
 
 未实现 / 待完善：
 
-- SMB 上传、重命名、删除；远程视频暂不生成缩略图；远程图片查看为单张，不包含相邻远程图片。
+- SMB 上传、重命名、删除；远程视频暂不生成缩略图；远程图片切换时未缓存的相邻图片仍需等待下载。
 - SMB 传输队列、断点续传、多通道、实时速度与吞吐统计。
 - SMB 密码加密存储（当前明文，优先级高）。
 - 首页“回收站”和“设置”入口尚未实现实际功能。

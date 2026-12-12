@@ -62,6 +62,8 @@ class SmbRepository(private val context: Context) {
             preferences[KEY_CONNECTIONS] = encodeConnections(current)
             clearLegacyKeys(preferences)
         }
+        // 配置变化后旧会话可能仍使用旧密码/共享，关闭闲置连接。
+        SmbSessionPool.invalidate(connection.id)
     }
 
     // 删除后整体重写列表，并顺手清理旧版单连接键。
@@ -71,6 +73,7 @@ class SmbRepository(private val context: Context) {
             preferences[KEY_CONNECTIONS] = encodeConnections(current)
             clearLegacyKeys(preferences)
         }
+        SmbSessionPool.invalidate(connectionId)
     }
 
     /**
@@ -119,109 +122,46 @@ class SmbRepository(private val context: Context) {
     suspend fun listDirectory(
         connection: SmbConnection,
         path: String,
-        timeoutMillis: Int = 10_000,
     ): SmbListResult = withContext(Dispatchers.IO) {
         if (connection.share.isBlank()) {
             return@withContext SmbListResult.Failure("该连接未设置共享名称，请先编辑连接")
         }
 
-        val primaryDialects = when (connection.version) {
-            SmbVersion.SMB2 -> SMB2_DIALECTS
-            else -> SMB3_DIALECTS
-        }
-
         try {
             SmbListResult.Success(
-                listDirectoryWithDialects(connection, path, primaryDialects, timeoutMillis),
+                SmbSessionPool.withShare(connection) { share ->
+                    listShare(share, path)
+                },
             )
         } catch (error: Exception) {
-            // AUTO 模式仅在协议协商失败时回退 SMB2。
-            if (connection.version == SmbVersion.AUTO && error.isNegotiationFailureForAuto()) {
-                try {
-                    SmbListResult.Success(
-                        listDirectoryWithDialects(
-                            connection,
-                            path,
-                            SMB2_DIALECTS,
-                            timeoutMillis,
-                        ),
-                    )
-                } catch (fallbackError: Exception) {
-                    SmbListResult.Failure(describeListError(fallbackError))
-                }
-            } else {
-                SmbListResult.Failure(describeListError(error))
-            }
+            SmbListResult.Failure(describeListError(error))
         }
     }
 
-    private fun listDirectoryWithDialects(
-        connection: SmbConnection,
-        path: String,
-        dialects: Array<SMB2Dialect>,
-        timeoutMillis: Int,
-    ): List<SmbRemoteEntry> {
-        val config = SmbConfig.builder()
-            .withTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
-            .withSoTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
-            .withDialects(*dialects)
-            .build()
-        val client = SMBClient(config)
-        var share: DiskShare? = null
-
-        try {
-            val server = client.connect(connection.host, connection.port)
-            val session = server.authenticate(
-                AuthenticationContext(
-                    connection.username,
-                    connection.password.toCharArray(),
-                    null,
-                ),
-            )
-            val openedShare = session.connectShare(
-                connection.share.trim().trim('\\', '/'),
-            )
-            if (openedShare !is DiskShare) {
-                runCatching { openedShare.close() }
-                throw IllegalStateException("该共享不是磁盘目录")
-            }
-            share = openedShare
-
-            val normalizedPath = path.trim('\\', '/')
-            return openedShare.list(normalizedPath)
-                .asSequence()
-                .mapNotNull { info ->
-                    val name = info.fileName
-                    if (name.isNullOrBlank() || name == "." || name == "..") {
-                        return@mapNotNull null
-                    }
-                    SmbRemoteEntry(
-                        name = name,
-                        isDirectory = (
-                            info.fileAttributes and
-                                FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value
-                            ) != 0L,
-                        sizeBytes = info.endOfFile,
-                        lastModifiedMillis = info.lastWriteTime.toEpochMillis(),
-                    )
+    private fun listShare(share: DiskShare, path: String): List<SmbRemoteEntry> {
+        val normalizedPath = path.trim('\\', '/')
+        return share.list(normalizedPath)
+            .asSequence()
+            .mapNotNull { info ->
+                val name = info.fileName
+                if (name.isNullOrBlank() || name == "." || name == "..") {
+                    return@mapNotNull null
                 }
-                .sortedWith(
-                    compareBy<SmbRemoteEntry> { !it.isDirectory }
-                        .thenBy { it.name.lowercase(Locale.getDefault()) },
+                SmbRemoteEntry(
+                    name = name,
+                    isDirectory = (
+                        info.fileAttributes and
+                            FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value
+                        ) != 0L,
+                    sizeBytes = info.endOfFile,
+                    lastModifiedMillis = info.lastWriteTime.toEpochMillis(),
                 )
-                .toList()
-        } finally {
-            runCatching { share?.close() }
-            runCatching { client.close() }
-        }
-    }
-
-    private fun Throwable.isNegotiationFailureForAuto(): Boolean = when (this) {
-        is SMBApiException -> failedCommand == SMB2MessageCommandCode.SMB2_NEGOTIATE
-        is TransportException ->
-            message?.lowercase()?.let { it.contains("negotiat") || it.contains("dialect") } == true
-
-        else -> false
+            }
+            .sortedWith(
+                compareBy<SmbRemoteEntry> { !it.isDirectory }
+                    .thenBy { it.name.lowercase(Locale.getDefault()) },
+            )
+            .toList()
     }
 
     private fun describeListError(error: Throwable): String = when (error) {
@@ -241,7 +181,6 @@ class SmbRepository(private val context: Context) {
         remotePath: String,
         destination: File,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
-        timeoutMillis: Int = 120_000,
     ): SmbTransferResult = withContext(Dispatchers.IO) {
         if (connection.share.isBlank()) {
             return@withContext SmbTransferResult.Failure("该连接未设置共享名称，请先编辑连接")
@@ -250,97 +189,44 @@ class SmbRepository(private val context: Context) {
             return@withContext SmbTransferResult.Failure("远程文件路径为空")
         }
 
-        val primaryDialects = when (connection.version) {
-            SmbVersion.SMB2 -> SMB2_DIALECTS
-            else -> SMB3_DIALECTS
-        }
-
         try {
-            downloadWithDialects(
-                connection = connection,
-                remotePath = remotePath,
-                destination = destination,
-                dialects = primaryDialects,
-                timeoutMillis = timeoutMillis,
-                onProgress = onProgress,
-            )
+            SmbSessionPool.withShare(connection) { share ->
+                downloadWithShare(
+                    share = share,
+                    remotePath = remotePath,
+                    destination = destination,
+                    onProgress = onProgress,
+                )
+            }
             SmbTransferResult.Success
         } catch (error: Exception) {
-            if (connection.version == SmbVersion.AUTO && error.isNegotiationFailureForAuto()) {
-                try {
-                    downloadWithDialects(
-                        connection = connection,
-                        remotePath = remotePath,
-                        destination = destination,
-                        dialects = SMB2_DIALECTS,
-                        timeoutMillis = timeoutMillis,
-                        onProgress = onProgress,
-                    )
-                    SmbTransferResult.Success
-                } catch (fallbackError: Exception) {
-                    SmbTransferResult.Failure(describeListError(fallbackError))
-                }
-            } else {
-                SmbTransferResult.Failure(describeListError(error))
-            }
+            SmbTransferResult.Failure(describeListError(error))
         }
     }
 
-    private fun downloadWithDialects(
-        connection: SmbConnection,
+    private fun downloadWithShare(
+        share: DiskShare,
         remotePath: String,
         destination: File,
-        dialects: Array<SMB2Dialect>,
-        timeoutMillis: Int,
         onProgress: (Long, Long) -> Unit,
     ) {
-        val config = SmbConfig.builder()
-            .withTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
-            .withSoTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
-            .withDialects(*dialects)
-            .build()
-        val client = SMBClient(config)
-        var share: DiskShare? = null
-
-        try {
-            val server = client.connect(connection.host, connection.port)
-            val session = server.authenticate(
-                AuthenticationContext(
-                    connection.username,
-                    connection.password.toCharArray(),
-                    null,
-                ),
-            )
-            val openedShare = session.connectShare(
-                connection.share.trim().trim('\\', '/'),
-            )
-            if (openedShare !is DiskShare) {
-                runCatching { openedShare.close() }
-                throw IllegalStateException("该共享不是磁盘目录")
+        destination.parentFile?.mkdirs()
+        share.openFile(
+            remotePath.trim('\\', '/'),
+            EnumSet.of(AccessMask.GENERIC_READ),
+            null,
+            null,
+            SMB2CreateDisposition.FILE_OPEN,
+            null,
+        ).use { remoteFile ->
+            destination.outputStream().buffered().use { output ->
+                remoteFile.read(
+                    output,
+                    ProgressListener { bytesDone, totalBytes ->
+                        onProgress(bytesDone, totalBytes)
+                    },
+                )
             }
-            share = openedShare
-
-            destination.parentFile?.mkdirs()
-            openedShare.openFile(
-                remotePath.trim('\\', '/'),
-                EnumSet.of(AccessMask.GENERIC_READ),
-                null,
-                null,
-                SMB2CreateDisposition.FILE_OPEN,
-                null,
-            ).use { remoteFile ->
-                destination.outputStream().buffered().use { output ->
-                    remoteFile.read(
-                        output,
-                        ProgressListener { bytesDone, totalBytes ->
-                            onProgress(bytesDone, totalBytes)
-                        },
-                    )
-                }
-            }
-        } finally {
-            runCatching { share?.close() }
-            runCatching { client.close() }
         }
     }
 

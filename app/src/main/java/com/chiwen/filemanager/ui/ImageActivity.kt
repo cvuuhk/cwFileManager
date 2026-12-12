@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import com.chiwen.filemanager.data.SmbRepository
 import com.chiwen.filemanager.ui.theme.ChiwenTheme
 import com.chiwen.filemanager.util.ImageGallerySession
 import java.io.File
@@ -29,6 +30,26 @@ class ImageActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
+
+        // SMB 图片会话：图库条目由远程路径组成，当前页按需下载，已下载的走预览缓存。
+        val remoteGallery = ImageGallerySession.remoteSnapshot()
+        if (remoteGallery != null) {
+            val source = SmbBrowserSource(
+                context = this,
+                connection = remoteGallery.connection,
+                repository = SmbRepository(this),
+            )
+            setContent {
+                ChiwenTheme {
+                    RemoteImageGalleryScreen(
+                        gallery = remoteGallery,
+                        source = source,
+                        onBack = { closeViewer() },
+                    )
+                }
+            }
+            return
+        }
 
         val (sessionImages, _) = ImageGallerySession.snapshot()
         // 有匹配的图库会话时沿用其顺序；否则至少显示当前这一张。

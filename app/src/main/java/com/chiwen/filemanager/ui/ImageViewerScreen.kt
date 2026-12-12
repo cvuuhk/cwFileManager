@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,19 +53,75 @@ import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.transition.Transition
 import com.bumptech.glide.signature.ObjectKey
 import com.chiwen.filemanager.util.ImagePreviewCache
+import com.chiwen.filemanager.util.RemoteImageGallery
 import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-// 图片查看页：横向分页浏览当前目录的图片，并提前预加载相邻页。
+private data class GalleryImageSource(
+    val key: String,
+    val name: String,
+    val localFile: File? = null,
+    val load: (suspend () -> File?)? = null,
+)
+
+// 本地图片查看：把本地文件列表转换成通用图库条目。
 @Composable
 fun ImageGalleryScreen(
     images: List<File>,
     initialIndex: Int,
     onBack: () -> Unit,
 ) {
+    val items = remember(images) {
+        images.map { file ->
+            GalleryImageSource(
+                key = file.absolutePath,
+                name = file.name,
+                localFile = file,
+            )
+        }
+    }
+    GalleryPager(items = items, initialIndex = initialIndex, onBack = onBack)
+}
+
+// SMB 图片查看：图片按需下载到预览缓存，再复用同一套横向图库。
+@Composable
+fun RemoteImageGalleryScreen(
+    gallery: RemoteImageGallery,
+    source: SmbBrowserSource,
+    onBack: () -> Unit,
+) {
+    val items = remember(gallery, source) {
+        gallery.images.map { image ->
+            GalleryImageSource(
+                key = "${gallery.parentPath}|${image.name}|${image.sizeBytes}|${image.lastModifiedMillis}",
+                name = image.name,
+                load = {
+                    source.openFile(
+                        entry = BrowserEntry(
+                            name = image.name,
+                            isDirectory = false,
+                            sizeBytes = image.sizeBytes,
+                            lastModifiedMillis = image.lastModifiedMillis,
+                        ),
+                        parentPath = gallery.parentPath,
+                        onProgress = { _, _ -> },
+                    )
+                },
+            )
+        }
+    }
+    GalleryPager(items = items, initialIndex = gallery.initialIndex, onBack = onBack)
+}
+
+@Composable
+private fun GalleryPager(
+    items: List<GalleryImageSource>,
+    initialIndex: Int,
+    onBack: () -> Unit,
+) {
     // 没有图片时只保留返回能力，避免 Pager 在空列表上崩溃。
-    if (images.isEmpty()) {
+    if (items.isEmpty()) {
         BackHandler { onBack() }
         Box(
             modifier = Modifier
@@ -77,22 +134,23 @@ fun ImageGalleryScreen(
     BackHandler { onBack() }
 
     val pagerState = rememberPagerState(
-        initialPage = initialIndex.coerceIn(0, images.lastIndex),
-        pageCount = { images.size },
+        initialPage = initialIndex.coerceIn(0, items.lastIndex),
+        pageCount = { items.size },
     )
     val context = LocalContext.current
 
-    // 预加载左右相邻图片，翻页时尽量直接命中 Glide 缓存。
+    // 本地图片提前预加载相邻页；远程图片由相邻页自己的加载协程按需下载。
     LaunchedEffect(pagerState.currentPage) {
         listOf(pagerState.currentPage - 1, pagerState.currentPage + 1)
-            .filter { it in images.indices }
+            .filter { it in items.indices }
             .forEach { index ->
+                val file = items[index].localFile ?: return@forEach
                 Glide.with(context)
                     .asBitmap()
-                    .load(images[index])
+                    .load(file)
                     .override(2048, 2048)
                     .fitCenter()
-                    .signature(ObjectKey(ImagePreviewCache.key(images[index])))
+                    .signature(ObjectKey(ImagePreviewCache.key(file)))
                     .preload(2048, 2048)
             }
     }
@@ -105,31 +163,33 @@ fun ImageGalleryScreen(
         beyondViewportPageCount = 1,
     ) { page ->
         GalleryImagePage(
-            file = images[page],
+            item = items[page],
             modifier = Modifier.fillMaxSize(),
         )
     }
 }
 
-// 单页图片负责加载、缩放与双击手势；状态按文件路径隔离，翻页后互不影响。
+// 单页图片负责加载、缩放与双击手势；状态按条目 key 隔离，翻页后互不影响。
 @Composable
 private fun GalleryImagePage(
-    file: File,
+    item: GalleryImageSource,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    // 浏览器可能已预解码当前图片，直接复用可避免进入时黑屏。
-    val initialBitmap = remember(file.absolutePath) { ImagePreviewCache.take(file) }
-    var bitmap by remember(file.absolutePath) { mutableStateOf(initialBitmap) }
-    var errorMessage by remember(file.absolutePath) { mutableStateOf<String?>(null) }
-    var retryToken by remember { mutableIntStateOf(0) }
+    var file by remember(item.key) { mutableStateOf(item.localFile) }
+    var bitmap by remember(item.key) { mutableStateOf<Bitmap?>(null) }
+    var loading by remember(item.key) {
+        mutableStateOf(item.localFile == null && item.load != null)
+    }
+    var errorMessage by remember(item.key) { mutableStateOf<String?>(null) }
+    var retryToken by remember(item.key) { mutableIntStateOf(0) }
 
-    var scale by remember(file.absolutePath) { mutableFloatStateOf(1f) }
-    var offset by remember(file.absolutePath) { mutableStateOf(Offset.Zero) }
-    var viewSize by remember { mutableStateOf(IntSize.Zero) }
+    var scale by remember(item.key) { mutableFloatStateOf(1f) }
+    var offset by remember(item.key) { mutableStateOf(Offset.Zero) }
+    var viewSize by remember(item.key) { mutableStateOf(IntSize.Zero) }
 
     val scope = rememberCoroutineScope()
-    var zoomJob by remember { mutableStateOf<Job?>(null) }
+    var zoomJob by remember(item.key) { mutableStateOf<Job?>(null) }
 
     // 双击在 1x 与 2.5x 之间切换，并以点击位置为中心计算偏移。
     fun toggleZoom(tap: Offset) {
@@ -161,42 +221,74 @@ private fun GalleryImagePage(
         }
     }
 
-    // 已有预解码图时不再重复请求 Glide；否则按需加载并在退出时清理。
-    DisposableEffect(file.absolutePath, retryToken) {
-        if (bitmap != null) {
-            onDispose { }
-        } else {
+    // 远程条目第一次显示时下载到预览缓存；已有缓存会直接命中。
+    LaunchedEffect(item.key, retryToken) {
+        if (file == null && item.load != null) {
+            loading = true
             errorMessage = null
-
-            val target = object : CustomTarget<Bitmap>() {
-                override fun onResourceReady(
-                    resource: Bitmap,
-                    transition: Transition<in Bitmap>?,
-                ) {
-                    bitmap = resource
-                    errorMessage = null
-                }
-
-                override fun onLoadFailed(errorDrawable: Drawable?) {
+            try {
+                val loaded = item.load()
+                file = loaded
+                if (loaded == null) {
                     errorMessage = "无法加载这张图片"
                 }
-
-                override fun onLoadCleared(placeholder: Drawable?) {
-                    bitmap = null
-                }
+            } catch (error: Exception) {
+                errorMessage = error.message ?: "无法加载这张图片"
             }
+            loading = false
+        }
+    }
 
-            Glide.with(context)
-                .asBitmap()
-                .load(file)
-                .override(2048, 2048)
-                .fitCenter()
-                .dontAnimate()
-                .signature(ObjectKey(ImagePreviewCache.key(file)))
-                .into(target)
+    // 文件就绪后再交给 Glide；预解码缓存命中时避免重复解码。
+    DisposableEffect(file?.absolutePath, retryToken) {
+        val currentFile = file
+        if (currentFile == null) {
+            bitmap = null
+            onDispose { }
+        } else {
+            val cached = ImagePreviewCache.take(currentFile)
+            if (cached != null) {
+                bitmap = cached
+                loading = false
+                errorMessage = null
+                onDispose { }
+            } else {
+                bitmap = null
+                errorMessage = null
+                loading = true
 
-            onDispose {
-                Glide.with(context).clear(target)
+                val target = object : CustomTarget<Bitmap>() {
+                    override fun onResourceReady(
+                        resource: Bitmap,
+                        transition: Transition<in Bitmap>?,
+                    ) {
+                        bitmap = resource
+                        loading = false
+                        errorMessage = null
+                    }
+
+                    override fun onLoadFailed(errorDrawable: Drawable?) {
+                        loading = false
+                        errorMessage = "无法加载这张图片"
+                    }
+
+                    override fun onLoadCleared(placeholder: Drawable?) {
+                        bitmap = null
+                    }
+                }
+
+                Glide.with(context)
+                    .asBitmap()
+                    .load(currentFile)
+                    .override(2048, 2048)
+                    .fitCenter()
+                    .dontAnimate()
+                    .signature(ObjectKey(ImagePreviewCache.key(currentFile)))
+                    .into(target)
+
+                onDispose {
+                    Glide.with(context).clear(target)
+                }
             }
         }
     }
@@ -206,6 +298,8 @@ private fun GalleryImagePage(
         contentAlignment = Alignment.Center,
     ) {
         when {
+            loading -> CircularProgressIndicator(color = Color.White)
+
             errorMessage != null -> Column(
                 modifier = Modifier.padding(32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -225,12 +319,12 @@ private fun GalleryImagePage(
 
             bitmap != null -> Image(
                 bitmap = bitmap!!.asImageBitmap(),
-                contentDescription = file.name,
+                contentDescription = item.name,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
                     .onSizeChanged { viewSize = it }
-                    .pointerInput(file.absolutePath) {
+                    .pointerInput(item.key) {
                         var lastTapTime = 0L
                         var lastTapPosition = Offset.Zero
                         val doubleTapSlop = viewConfiguration.touchSlop * 2f

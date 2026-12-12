@@ -117,6 +117,8 @@ import com.chiwen.filemanager.util.DocumentThumbnailLoader
 import com.chiwen.filemanager.util.ExternalFileOpener
 import com.chiwen.filemanager.util.ImageGallerySession
 import com.chiwen.filemanager.util.ImagePreviewCache
+import com.chiwen.filemanager.util.RemoteGalleryImage
+import com.chiwen.filemanager.util.RemoteImageGallery
 import com.chiwen.filemanager.util.OpenWithApp
 import com.chiwen.filemanager.util.ThumbnailSupport
 import kotlinx.coroutines.CancellationException
@@ -437,7 +439,10 @@ fun BrowserScreen(
     }
 
     // 先把整个图库和当前索引交给查看页，再预解码当前图片，减少进入后的黑屏时间。
-    fun requestOpenImage(file: File) {
+    fun requestOpenImage(
+        file: File,
+        remoteGallery: RemoteImageGallery? = null,
+    ) {
         // 防止连续点击重复启动看图页。
         if (preparingImage) return
         preparingImage = true
@@ -450,7 +455,11 @@ fun BrowserScreen(
         val initialIndex = images
             .indexOfFirst { it.absolutePath == file.absolutePath }
             .coerceAtLeast(0)
-        ImageGallerySession.set(images, initialIndex)
+        if (remoteGallery != null) {
+            ImageGallerySession.setRemote(remoteGallery)
+        } else {
+            ImageGallerySession.set(images, initialIndex)
+        }
 
         // 预解码当前图并放入单张缓存，查看页取走即清空。
         scope.launch {
@@ -525,7 +534,48 @@ fun BrowserScreen(
         }
     }
 
+    fun buildRemoteGallery(entry: BrowserEntry): RemoteImageGallery? {
+        val smbSource = source as? SmbBrowserSource ?: return null
+        val remoteImages = sortedEntries.filter {
+            it.file == null && ThumbnailSupport.isViewableImageName(it.name)
+        }
+        val index = remoteImages.indexOfFirst {
+            it.name == entry.name && it.sizeBytes == entry.sizeBytes
+        }
+        if (index < 0) return null
+        return RemoteImageGallery(
+            connection = smbSource.connection,
+            parentPath = currentPath,
+            images = remoteImages.map { image ->
+                RemoteGalleryImage(
+                    name = image.name,
+                    sizeBytes = image.sizeBytes,
+                    lastModifiedMillis = image.lastModifiedMillis,
+                )
+            },
+            initialIndex = index,
+        )
+    }
+
+    fun handleOpenedRemoteFile(entry: BrowserEntry, file: File) {
+        if (ThumbnailSupport.isViewableImage(file)) {
+            requestOpenImage(
+                file = file,
+                remoteGallery = buildRemoteGallery(entry),
+            )
+        } else {
+            requestOpenExternal(file)
+        }
+    }
+
     fun openRemoteEntry(entry: BrowserEntry) {
+        // 命中本地缓存时直接打开，不显示下载进度。
+        val cached = source.cachedLocalFile(entry, currentPath)
+        if (cached != null) {
+            handleOpenedRemoteFile(entry, cached)
+            return
+        }
+
         scope.launch {
             remoteTransfer = RemoteTransferState(
                 title = "正在打开…",
@@ -539,10 +589,8 @@ fun BrowserScreen(
                 remoteTransfer = null
                 if (file == null) {
                     Toast.makeText(context, "无法打开远程文件", Toast.LENGTH_SHORT).show()
-                } else if (ThumbnailSupport.isViewableImage(file)) {
-                    requestOpenImage(file)
                 } else {
-                    requestOpenExternal(file)
+                    handleOpenedRemoteFile(entry, file)
                 }
             } catch (error: Exception) {
                 remoteTransfer = null
