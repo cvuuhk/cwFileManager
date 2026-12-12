@@ -8,6 +8,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.chiwen.filemanager.ui.theme.ChiwenTheme
+import com.chiwen.filemanager.util.ImageGallerySession
 import java.io.File
 
 class ImageActivity : ComponentActivity() {
@@ -31,10 +32,21 @@ class ImageActivity : ComponentActivity() {
             isAppearanceLightNavigationBars = false
         }
 
+        val (sessionImages, _) = ImageGallerySession.snapshot()
+        val images = if (sessionImages.any { it.absolutePath == path }) {
+            sessionImages
+        } else {
+            listOf(File(path))
+        }
+        val initialIndex = images
+            .indexOfFirst { it.absolutePath == path }
+            .coerceAtLeast(0)
+
         setContent {
             ChiwenTheme {
-                ImageViewerScreen(
-                    file = File(path),
+                ImageGalleryScreen(
+                    images = images,
+                    initialIndex = initialIndex,
                     onBack = { closeViewer() },
                 )
             }

@@ -3,9 +3,15 @@ package com.chiwen.filemanager.ui
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,16 +19,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,11 +53,65 @@ import com.bumptech.glide.request.transition.Transition
 import com.bumptech.glide.signature.ObjectKey
 import com.chiwen.filemanager.util.ImagePreviewCache
 import java.io.File
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 @Composable
-fun ImageViewerScreen(
-    file: File,
+fun ImageGalleryScreen(
+    images: List<File>,
+    initialIndex: Int,
     onBack: () -> Unit,
+) {
+    if (images.isEmpty()) {
+        BackHandler { onBack() }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+        )
+        return
+    }
+
+    BackHandler { onBack() }
+
+    val pagerState = rememberPagerState(
+        initialPage = initialIndex.coerceIn(0, images.lastIndex),
+        pageCount = { images.size },
+    )
+    val context = LocalContext.current
+
+    LaunchedEffect(pagerState.currentPage) {
+        listOf(pagerState.currentPage - 1, pagerState.currentPage + 1)
+            .filter { it in images.indices }
+            .forEach { index ->
+                Glide.with(context)
+                    .asBitmap()
+                    .load(images[index])
+                    .override(2048, 2048)
+                    .fitCenter()
+                    .signature(ObjectKey(ImagePreviewCache.key(images[index])))
+                    .preload(2048, 2048)
+            }
+    }
+
+    HorizontalPager(
+        state = pagerState,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+        beyondViewportPageCount = 1,
+    ) { page ->
+        GalleryImagePage(
+            file = images[page],
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+@Composable
+private fun GalleryImagePage(
+    file: File,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val initialBitmap = remember(file.absolutePath) { ImagePreviewCache.take(file) }
@@ -55,13 +119,39 @@ fun ImageViewerScreen(
     var errorMessage by remember(file.absolutePath) { mutableStateOf<String?>(null) }
     var retryToken by remember { mutableIntStateOf(0) }
 
-    BackHandler {
-        onBack()
-    }
-
     var scale by remember(file.absolutePath) { mutableFloatStateOf(1f) }
     var offset by remember(file.absolutePath) { mutableStateOf(Offset.Zero) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val scope = rememberCoroutineScope()
+    var zoomJob by remember { mutableStateOf<Job?>(null) }
+
+    fun toggleZoom(tap: Offset) {
+        val startScale = scale
+        val startOffset = offset
+        val targetScale = if (startScale > 1.01f) 1f else 2.5f
+        val targetOffset = if (targetScale <= 1f ||
+            viewSize.width == 0 ||
+            viewSize.height == 0
+        ) {
+            Offset.Zero
+        } else {
+            val center = Offset(viewSize.width / 2f, viewSize.height / 2f)
+            (tap - center) * (1f - targetScale)
+        }
+
+        zoomJob?.cancel()
+        zoomJob = scope.launch {
+            animate(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 220),
+            ) { progress, _ ->
+                scale = startScale + (targetScale - startScale) * progress
+                offset = startOffset + (targetOffset - startOffset) * progress
+            }
+        }
+    }
 
     DisposableEffect(file.absolutePath, retryToken) {
         if (bitmap != null) {
@@ -103,9 +193,7 @@ fun ImageViewerScreen(
     }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black),
+        modifier = modifier.background(Color.Black),
         contentAlignment = Alignment.Center,
     ) {
         when {
@@ -133,28 +221,78 @@ fun ImageViewerScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .onSizeChanged { viewSize = it }
-                    .pointerInput(Unit) {
-                        detectTransformGestures { centroid, pan, zoom, _ ->
-                            if (viewSize.width == 0 || viewSize.height == 0) {
-                                return@detectTransformGestures
-                            }
+                    .pointerInput(file.absolutePath) {
+                        var lastTapTime = 0L
+                        var lastTapPosition = Offset.Zero
+                        val doubleTapSlop = viewConfiguration.touchSlop * 2f
 
-                            val oldScale = scale
-                            val newScale = (oldScale * zoom).coerceIn(1f, 6f)
-                            if (newScale <= 1f) {
-                                scale = 1f
-                                offset = Offset.Zero
+                        awaitEachGesture {
+                            var transformActive = false
+                            var moved = false
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downPosition = down.position
+                            zoomJob?.cancel()
+
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change != null &&
+                                    (change.position - downPosition).getDistance() >
+                                    viewConfiguration.touchSlop
+                                ) {
+                                    moved = true
+                                }
+
+                                if (pressedCount >= 2) {
+                                    transformActive = true
+                                }
+
+                                val shouldHandle = transformActive || scale > 1f
+                                if (shouldHandle && pressedCount > 0) {
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+
+                                    if (centroid != Offset.Unspecified) {
+                                        val oldScale = scale
+                                        val newScale = (oldScale * zoom).coerceIn(1f, 6f)
+                                        if (newScale <= 1f) {
+                                            scale = 1f
+                                            offset = Offset.Zero
+                                        } else if (viewSize.width > 0 && viewSize.height > 0) {
+                                            val scaleChange = newScale / oldScale
+                                            val center = Offset(
+                                                viewSize.width / 2f,
+                                                viewSize.height / 2f,
+                                            )
+                                            val focus = centroid - center
+                                            offset = offset * scaleChange +
+                                                focus * (1f - scaleChange) +
+                                                pan
+                                            scale = newScale
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+
+                            if (transformActive || moved) {
+                                lastTapTime = 0L
                             } else {
-                                val scaleChange = newScale / oldScale
-                                val center = Offset(
-                                    viewSize.width / 2f,
-                                    viewSize.height / 2f,
-                                )
-                                val focus = centroid - center
-                                offset = offset * scaleChange +
-                                    focus * (1f - scaleChange) +
-                                    pan
-                                scale = newScale
+                                val now = System.currentTimeMillis()
+                                val isDoubleTap =
+                                    now - lastTapTime <= viewConfiguration.doubleTapTimeoutMillis &&
+                                        (downPosition - lastTapPosition).getDistance() <=
+                                        doubleTapSlop
+                                if (isDoubleTap) {
+                                    lastTapTime = 0L
+                                    toggleZoom(downPosition)
+                                } else {
+                                    lastTapTime = now
+                                    lastTapPosition = downPosition
+                                }
                             }
                         }
                     }

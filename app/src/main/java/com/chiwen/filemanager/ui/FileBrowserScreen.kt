@@ -85,6 +85,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bumptech.glide.Glide
 import com.bumptech.glide.signature.ObjectKey
 import com.chiwen.filemanager.util.DocumentThumbnailLoader
+import com.chiwen.filemanager.util.ImageGallerySession
 import com.chiwen.filemanager.util.ImagePreviewCache
 import com.chiwen.filemanager.util.ThumbnailSupport
 import kotlinx.coroutines.Dispatchers
@@ -366,6 +367,14 @@ fun FileBrowserScreen(
                         onOpenImage = {
                             if (!preparingImage) {
                                 preparingImage = true
+                                val images = sortedEntries
+                                    .filter { ThumbnailSupport.isViewableImage(it) }
+                                    .ifEmpty { listOf(file) }
+                                val initialIndex = images
+                                    .indexOfFirst { it.absolutePath == file.absolutePath }
+                                    .coerceAtLeast(0)
+                                ImageGallerySession.set(images, initialIndex)
+
                                 scope.launch {
                                     val future = Glide.with(context)
                                         .asBitmap()
