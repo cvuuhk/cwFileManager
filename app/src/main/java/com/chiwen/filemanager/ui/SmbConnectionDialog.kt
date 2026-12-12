@@ -79,16 +79,18 @@ fun SmbConnectionDialog(
     }
     var passwordVisible by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
+    var hostMissing by remember { mutableStateOf(false) }
 
     fun buildConnection(): SmbConnection? {
         val trimmedHost = host.trim()
         val portNumber = port.trim().toIntOrNull()
+        hostMissing = trimmedHost.isEmpty()
         validationError = when {
-            trimmedHost.isEmpty() -> "请填写主机地址"
+            hostMissing -> null
             portNumber == null || portNumber !in 1..65535 -> "端口必须是 1–65535 之间的数字"
             else -> null
         }
-        if (validationError != null) return null
+        if (hostMissing || validationError != null) return null
         return SmbConnection(
             displayName = displayName.trim().ifEmpty { trimmedHost },
             host = trimmedHost,
@@ -136,21 +138,18 @@ fun SmbConnectionDialog(
                         value = host,
                         onValueChange = {
                             host = it
+                            hostMissing = false
                             validationError = null
                             onResetTest()
                         },
                         modifier = Modifier.weight(1f),
                         label = { Text("主机") },
-                        placeholder = { Text("NAS 地址或主机名") },
-                        isError = validationError != null && host.isBlank(),
-                        supportingText = {
-                            Text(
-                                if (validationError != null && host.isBlank()) {
-                                    "主机为必填项"
-                                } else {
-                                    "例如 192.168.1.101"
-                                },
-                            )
+                        placeholder = { Text("例如 192.168.1.101") },
+                        isError = hostMissing,
+                        supportingText = if (hostMissing) {
+                            { Text("主机为必填项") }
+                        } else {
+                            null
                         },
                         singleLine = true,
                     )
@@ -163,7 +162,6 @@ fun SmbConnectionDialog(
                         },
                         modifier = Modifier.width(116.dp),
                         label = { Text("端口") },
-                        supportingText = { Text("默认 445") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     )

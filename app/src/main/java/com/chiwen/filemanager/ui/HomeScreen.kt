@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,7 +33,6 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Router
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.Card
@@ -44,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -191,9 +192,6 @@ private fun HomeContent(
                     )
                 },
                 actions = {
-                    IconButton(onClick = onResetPendingDelete) {
-                        Icon(Icons.Rounded.Search, contentDescription = "搜索")
-                    }
                     IconButton(onClick = onResetPendingDelete) {
                         Icon(Icons.Rounded.Settings, contentDescription = "设置")
                     }
@@ -403,19 +401,25 @@ private fun SmbConnectionCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    text = if (isPendingDelete) {
-                        "再次点击删除按钮确认删除"
-                    } else {
-                        "${connection.target} · ${connection.version.label}"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isPendingDelete) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
+                if (isPendingDelete) {
+                    Text(
+                        text = "再次点击删除按钮确认删除",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    Spacer(Modifier.height(4.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        InfoTag(connection.endpoint)
+                        if (connection.share.isNotBlank()) {
+                            InfoTag(connection.share)
+                        }
+                        InfoTag(connection.version.label)
+                    }
+                }
             }
             IconButton(onClick = onEdit) {
                 Icon(
@@ -439,6 +443,21 @@ private fun SmbConnectionCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun InfoTag(text: String) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
