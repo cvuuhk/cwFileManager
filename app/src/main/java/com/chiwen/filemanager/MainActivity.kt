@@ -4,7 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import com.chiwen.filemanager.ui.HomeScreen
+import com.chiwen.filemanager.ui.CwFileManagerApp
 import com.chiwen.filemanager.ui.theme.ChiwenTheme
 
 class MainActivity : ComponentActivity() {
@@ -13,7 +13,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             ChiwenTheme {
-                HomeScreen()
+                CwFileManagerApp()
             }
         }
     }

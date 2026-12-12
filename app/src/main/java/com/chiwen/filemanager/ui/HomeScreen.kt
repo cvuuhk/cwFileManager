@@ -72,7 +72,11 @@ import com.chiwen.filemanager.data.SmbVersion
 import com.chiwen.filemanager.ui.theme.ChiwenTheme
 
 @Composable
-fun HomeScreen(modifier: Modifier = Modifier) {
+fun HomeScreen(
+    modifier: Modifier = Modifier,
+    onOpenStorage: () -> Unit = {},
+    onOpenDownloads: () -> Unit = {},
+) {
     val viewModel: SmbViewModel = viewModel()
     val context = LocalContext.current
     val savedConnections by viewModel.savedConnections.collectAsStateWithLifecycle()
@@ -119,6 +123,8 @@ fun HomeScreen(modifier: Modifier = Modifier) {
             }
         },
         onResetPendingDelete = { pendingDeleteId = null },
+        onOpenStorage = onOpenStorage,
+        onOpenDownloads = onOpenDownloads,
         modifier = modifier,
     )
 
@@ -171,6 +177,8 @@ private fun HomeContent(
     onEditSmbClick: (SmbConnection) -> Unit,
     onDeleteSmbClick: (SmbConnection) -> Unit,
     onResetPendingDelete: () -> Unit,
+    onOpenStorage: () -> Unit,
+    onOpenDownloads: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Scaffold(
@@ -222,7 +230,19 @@ private fun HomeContent(
         ) {
             item { StorageCard() }
             item { SectionHeader(title = "本地") }
-            item { LocalShortcuts(onItemClick = onResetPendingDelete) }
+            item {
+                LocalShortcuts(
+                    onMainStorageClick = {
+                        onResetPendingDelete()
+                        onOpenStorage()
+                    },
+                    onDownloadsClick = {
+                        onResetPendingDelete()
+                        onOpenDownloads()
+                    },
+                    onTrashClick = onResetPendingDelete,
+                )
+            }
             item { SectionHeader(title = "SMB / NAS") }
             if (connections.isEmpty()) {
                 item { EmptySmbCard() }
@@ -462,7 +482,11 @@ private fun InfoTag(text: String) {
 }
 
 @Composable
-private fun LocalShortcuts(onItemClick: () -> Unit) {
+private fun LocalShortcuts(
+    onMainStorageClick: () -> Unit,
+    onDownloadsClick: () -> Unit,
+    onTrashClick: () -> Unit,
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -481,19 +505,19 @@ private fun LocalShortcuts(onItemClick: () -> Unit) {
                 label = "主存",
                 icon = Icons.Rounded.Storage,
                 tint = Color(0xFF1E88E5),
-                onClick = onItemClick,
+                onClick = onMainStorageClick,
             )
             LocalShortcutItem(
                 label = "下载",
                 icon = Icons.Rounded.Download,
                 tint = Color(0xFF43A047),
-                onClick = onItemClick,
+                onClick = onDownloadsClick,
             )
             LocalShortcutItem(
                 label = "回收站",
                 icon = Icons.Rounded.DeleteOutline,
                 tint = Color(0xFFE53935),
-                onClick = onItemClick,
+                onClick = onTrashClick,
             )
         }
     }
@@ -556,6 +580,8 @@ private fun HomeScreenPreview() {
             onEditSmbClick = {},
             onDeleteSmbClick = {},
             onResetPendingDelete = {},
+            onOpenStorage = {},
+            onOpenDownloads = {},
         )
     }
 }
@@ -585,6 +611,8 @@ private fun HomeScreenSavedPreview() {
             onEditSmbClick = {},
             onDeleteSmbClick = {},
             onResetPendingDelete = {},
+            onOpenStorage = {},
+            onOpenDownloads = {},
         )
     }
 }
